@@ -1,0 +1,6 @@
+[package]
+name = "fleetr-runtime"
+version = "0.0.0"
+edition = "2021"
+description = "Own OCI runtime: namespaces, cgroup v1/v2, pivot_root, overlayfs. No external runc/mount/ip commands."
+publish = false
