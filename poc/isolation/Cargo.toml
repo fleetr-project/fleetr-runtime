@@ -1,0 +1,12 @@
+[package]
+name = "poc-isolation"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "PoC: which isolation primitives work in this environment (fleetr-runtime#1)."
+
+[dependencies]
+libc = "0.2"
+
+# Standalone PoC, not part of the fleetr-runtime workspace.
+[workspace]
