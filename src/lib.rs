@@ -1,7 +1,483 @@
 //! Own OCI runtime: namespaces, cgroup v1/v2, pivot_root, overlayfs. No external runc/mount/ip commands.
+//!
+//! [`Runtime`] starts a process as pid 1 of new PID, mount, UTS, IPC and
+//! cgroup namespaces, inside a cgroup with [`Limits`], with its root switched
+//! (pivot_root) to an overlay of a read-only rootfs directory, and its
+//! stdout/stderr appended to a log file. Choices follow docs/poc-runtime.md.
+//!
+//! This crate is the syscall boundary, so it does I/O; the decision logic that
+//! can be pure (cgroup layout and limit plan) lives in [`cgroup`].
+// shortcut: the container table lives in memory, so a restarted runtime loses
+// track of running containers; persist it under the state dir when the agent
+// must survive restarts.
+// shortcut: no network namespace (host networking) until Phase 2 networking.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn builds() {}
+pub mod cgroup;
+
+pub use cgroup::{Layout, Limits};
+
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsStr};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// cgroup group that holds all containers.
+const CGROUP_PARENT: &str = "fleetr";
+const STACK_SIZE: usize = 1 << 20;
+
+/// What to run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Spec {
+    /// Directory used read-only as the container's root (an unpacked image).
+    pub rootfs: PathBuf,
+    /// `args[0]` is the executable's path inside the rootfs; no PATH lookup.
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub limits: Limits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Running,
+    /// Exit code, or 128 + signal number if killed by a signal.
+    Exited(i32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub id: String,
+    /// Host pid of the container's pid 1.
+    pub pid: i32,
+    pub state: State,
+}
+
+/// How the writable root is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootfsMode {
+    /// overlayfs: rootfs as lower, per-container upper and work dirs.
+    Overlay,
+    /// Fallback without overlayfs: copy the rootfs per container.
+    Copy,
+}
+
+struct Container {
+    pid: i32,
+    cgroup: cgroup::Plan,
+    dir: PathBuf,
+}
+
+pub struct Runtime {
+    state_dir: PathBuf,
+    layout: Layout,
+    /// Detected from /proc/filesystems; public so tests can force [`RootfsMode::Copy`].
+    pub rootfs_mode: RootfsMode,
+    containers: BTreeMap<String, Container>,
+}
+
+impl Runtime {
+    /// A runtime keeping per-container files under `state_dir`. Detects the
+    /// cgroup layout and overlayfs support of this host.
+    pub fn new(state_dir: impl Into<PathBuf>) -> io::Result<Runtime> {
+        let state_dir = state_dir.into();
+        std::fs::create_dir_all(&state_dir)?;
+        let overlay = std::fs::read_to_string("/proc/filesystems")?
+            .lines()
+            .any(|l| l.split_whitespace().last() == Some("overlay"));
+        Ok(Runtime {
+            state_dir,
+            layout: Layout::detect(Path::new("/sys/fs/cgroup")),
+            rootfs_mode: if overlay {
+                RootfsMode::Overlay
+            } else {
+                RootfsMode::Copy
+            },
+            containers: BTreeMap::new(),
+        })
+    }
+
+    /// Start container `id`. Fails with `AlreadyExists` if `id` is present,
+    /// even when it has exited; [`Runtime::stop`] removes it.
+    pub fn start(&mut self, id: &str, spec: &Spec) -> io::Result<()> {
+        if self.containers.contains_key(id) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, id.to_string()));
+        }
+        if id.is_empty() || id.len() > 64 || id.contains(['/', '\0']) || id.starts_with('.') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad container id {id:?}"),
+            ));
+        }
+        if spec.args.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty args"));
+        }
+        let dir = self.state_dir.join(id);
+        if dir.exists() {
+            // Leftover from a crashed runtime; nothing runs from it any more.
+            std::fs::remove_dir_all(&dir)?;
+        }
+        let merged = dir.join("rootfs");
+        std::fs::create_dir_all(&merged)?;
+        let overlay_opts = match self.rootfs_mode {
+            RootfsMode::Overlay => {
+                std::fs::create_dir(dir.join("upper"))?;
+                std::fs::create_dir(dir.join("work"))?;
+                Some(format!(
+                    "lowerdir={},upperdir={},workdir={}",
+                    spec.rootfs.canonicalize()?.display(),
+                    dir.join("upper").display(),
+                    dir.join("work").display()
+                ))
+            }
+            RootfsMode::Copy => {
+                copy_tree(&spec.rootfs, &merged)?;
+                None
+            }
+        };
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("log"))?;
+        let null = std::fs::File::open("/dev/null")?;
+        let (sync_r, sync_w) = pipe()?;
+        let (err_r, err_w) = pipe()?;
+        let merged = merged.canonicalize()?;
+
+        let args = ChildArgs {
+            sync_r: sync_r.as_raw_fd(),
+            err_w: err_w.as_raw_fd(),
+            log: log.as_raw_fd(),
+            null: null.as_raw_fd(),
+            hostname: id.as_bytes().to_vec(),
+            overlay_opts: overlay_opts.map(cstr).transpose()?,
+            merged: cstr(merged.as_os_str())?,
+            put_old: cstr(merged.join(".fleetr-old").as_os_str())?,
+            proc_dir: cstr(merged.join("proc").as_os_str())?,
+            exe: cstr(&spec.args[0])?,
+            argv: spec.args.iter().map(cstr).collect::<io::Result<_>>()?,
+            envp: spec
+                .env
+                .iter()
+                .map(|(k, v)| cstr(format!("{k}={v}")))
+                .collect::<io::Result<_>>()?,
+        };
+        let argv = nul_terminated(&args.argv);
+        let envp = nul_terminated(&args.envp);
+        let mut child = (args, argv, envp);
+        let mut stack = vec![0u8; STACK_SIZE];
+        let flags = libc::CLONE_NEWPID
+            | libc::CLONE_NEWNS
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::SIGCHLD;
+        // SAFETY: syscall boundary. The child gets a copy of this address space
+        // (no CLONE_VM), so `stack` and `child` stay valid in it; the stack grows
+        // down from its end. `child_main` only makes raw syscalls on data
+        // prepared here, so it is safe after clone in a multi-threaded process.
+        let pid = unsafe {
+            libc::clone(
+                child_main,
+                stack.as_mut_ptr().add(STACK_SIZE).cast(),
+                flags,
+                (&mut child as *mut ChildData).cast(),
+            )
+        };
+        if pid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        drop((sync_r, err_w));
+
+        let cg = self.layout.plan(CGROUP_PARENT, id, spec.limits);
+        let joined = cgroup::apply(&cg, pid);
+        if joined.is_ok() {
+            // Release the child; it is now in its cgroup.
+            // SAFETY: syscall boundary; writes one byte from a live buffer.
+            unsafe { libc::write(sync_w.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        }
+        drop(sync_w);
+        let mut report = Vec::new();
+        let read = std::fs::File::from(err_r).read_to_end(&mut report);
+        let failure = match (joined, read) {
+            (Err(e), _) | (_, Err(e)) => Some(e),
+            // The pipe is close-on-exec: EOF without bytes means execve succeeded.
+            (Ok(()), Ok(_)) if report.is_empty() => None,
+            (Ok(()), Ok(_)) => Some(decode_child_error(&report)),
+        };
+        let c = Container {
+            pid,
+            cgroup: cg,
+            dir,
+        };
+        if let Some(e) = failure {
+            kill_and_reap(pid);
+            let _ = cleanup(&c);
+            return Err(e);
+        }
+        self.containers.insert(id.to_string(), c);
+        Ok(())
+    }
+
+    /// Stop container `id` and remove it: SIGTERM, then SIGKILL after `grace`.
+    /// Killing pid 1 tears down its PID namespace, so no process survives.
+    pub fn stop(&mut self, id: &str, grace: Duration) -> io::Result<()> {
+        let c = self
+            .containers
+            .remove(id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, id.to_string()))?;
+        // SAFETY: syscall boundary; `c.pid` is our unreaped child, so the pid
+        // cannot have been recycled.
+        unsafe { libc::kill(c.pid, libc::SIGTERM) };
+        let deadline = Instant::now() + grace;
+        while exit_state(c.pid) == State::Running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill_and_reap(c.pid);
+        cleanup(&c)
+    }
+
+    /// All containers, running or exited, sorted by id.
+    pub fn list(&self) -> Vec<Info> {
+        self.containers
+            .iter()
+            .map(|(id, c)| Info {
+                id: id.clone(),
+                pid: c.pid,
+                state: exit_state(c.pid),
+            })
+            .collect()
+    }
+
+    /// The file holding the container's stdout and stderr.
+    pub fn log_path(&self, id: &str) -> Option<PathBuf> {
+        self.containers.get(id).map(|c| c.dir.join("log"))
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+}
+
+impl Drop for Runtime {
+    /// Never leak sandboxes: kill whatever is still registered.
+    fn drop(&mut self) {
+        for c in std::mem::take(&mut self.containers).into_values() {
+            kill_and_reap(c.pid);
+            let _ = cleanup(&c);
+        }
+    }
+}
+
+fn cleanup(c: &Container) -> io::Result<()> {
+    // Mounts lived in the container's mount namespace, gone with its processes.
+    cgroup::remove(&c.cgroup)?;
+    std::fs::remove_dir_all(&c.dir)
+}
+
+/// Exit state of child `pid`, left unreaped so its pid cannot be recycled.
+fn exit_state(pid: i32) -> State {
+    // SAFETY: syscall boundary; `info` is a zeroed out-parameter.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: syscall boundary; valid pointer to `info`.
+    let rc = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+    // SAFETY: waitid filled `info` (or left it zeroed: si_pid 0 = still running).
+    let (si_pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+    if rc != 0 || si_pid == 0 {
+        return State::Running;
+    }
+    if info.si_code == libc::CLD_EXITED {
+        State::Exited(status)
+    } else {
+        State::Exited(128 + status)
+    }
+}
+
+fn kill_and_reap(pid: i32) {
+    // SAFETY: syscall boundary; `pid` is our unreaped child.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
+}
+
+fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: syscall boundary; `fds` is a valid 2-int buffer.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pipe2 returned two fresh fds that nothing else owns.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn cstr(s: impl AsRef<OsStr>) -> io::Result<CString> {
+    CString::new(s.as_ref().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+fn nul_terminated(v: &[CString]) -> Vec<*const libc::c_char> {
+    v.iter()
+        .map(|s| s.as_ptr())
+        .chain([std::ptr::null()])
+        .collect()
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            std::fs::create_dir(&dst)?;
+            copy_tree(&src, &dst)?;
+        } else if ty.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Child setup steps, reported back on failure.
+const STEPS: [&str; 10] = [
+    "wait for cgroup join",
+    "stdio",
+    "unshare cgroup ns",
+    "sethostname",
+    "make / private",
+    "mount rootfs",
+    "mkdir put_old",
+    "pivot_root",
+    "mount /proc",
+    "execve",
+];
+
+fn decode_child_error(report: &[u8]) -> io::Error {
+    if report.len() < 5 {
+        return io::Error::other("container setup failed without a report");
+    }
+    let errno = i32::from_ne_bytes(report[1..5].try_into().expect("4 bytes"));
+    let step = STEPS.get(report[0] as usize).copied().unwrap_or("?");
+    let e = io::Error::from_raw_os_error(errno);
+    io::Error::new(e.kind(), format!("container setup: {step}: {e}"))
+}
+
+struct ChildArgs {
+    sync_r: i32,
+    err_w: i32,
+    log: i32,
+    null: i32,
+    hostname: Vec<u8>,
+    overlay_opts: Option<CString>,
+    merged: CString,
+    put_old: CString,
+    proc_dir: CString,
+    exe: CString,
+    argv: Vec<CString>,
+    envp: Vec<CString>,
+}
+
+type ChildData = (
+    ChildArgs,
+    Vec<*const libc::c_char>,
+    Vec<*const libc::c_char>,
+);
+
+/// Runs in the cloned child. Only raw syscalls on prepared data: no
+/// allocation, no locks (the parent may be multi-threaded).
+extern "C" fn child_main(data: *mut libc::c_void) -> libc::c_int {
+    // SAFETY: `data` points to the ChildData that `start` passed to clone,
+    // valid in this copied address space.
+    let (a, argv, envp) = unsafe { &*(data as *const ChildData) };
+    let fail = |step: u8| -> libc::c_int {
+        // SAFETY: syscall boundary; errno location is thread-local and valid.
+        let errno = unsafe { *libc::__errno_location() };
+        let mut msg = [0u8; 5];
+        msg[0] = step;
+        msg[1..].copy_from_slice(&errno.to_ne_bytes());
+        // SAFETY: syscall boundary; writes from a live stack buffer, then exits
+        // without running Rust destructors or atexit handlers.
+        unsafe {
+            libc::write(a.err_w, msg.as_ptr().cast(), msg.len());
+            libc::_exit(127)
+        }
+    };
+    let empty = c"".as_ptr();
+    // SAFETY: syscall boundary for all calls below. Every pointer comes from a
+    // CString or buffer owned by `a`, alive for the duration of the call.
+    unsafe {
+        let mut b = [0u8; 1];
+        if libc::read(a.sync_r, b.as_mut_ptr().cast(), 1) != 1 {
+            return fail(0);
+        }
+        if libc::dup2(a.null, 0) < 0 || libc::dup2(a.log, 1) < 0 || libc::dup2(a.log, 2) < 0 {
+            return fail(1);
+        }
+        // After the cgroup join, so the container sees its own group as root.
+        if libc::unshare(libc::CLONE_NEWCGROUP) != 0 {
+            return fail(2);
+        }
+        if libc::sethostname(a.hostname.as_ptr().cast(), a.hostname.len()) != 0 {
+            return fail(3);
+        }
+        // Nothing mounted below may propagate to the host.
+        let root = c"/".as_ptr();
+        if libc::mount(
+            empty,
+            root,
+            empty,
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        ) != 0
+        {
+            return fail(4);
+        }
+        let rc = match &a.overlay_opts {
+            Some(opts) => libc::mount(
+                c"overlay".as_ptr(),
+                a.merged.as_ptr(),
+                c"overlay".as_ptr(),
+                0,
+                opts.as_ptr().cast(),
+            ),
+            // pivot_root needs a mount point; bind the copied tree onto itself.
+            None => libc::mount(
+                a.merged.as_ptr(),
+                a.merged.as_ptr(),
+                empty,
+                libc::MS_BIND | libc::MS_REC,
+                std::ptr::null(),
+            ),
+        };
+        if rc != 0 {
+            return fail(5);
+        }
+        for dir in [&a.put_old, &a.proc_dir] {
+            if libc::mkdir(dir.as_ptr(), 0o755) != 0 && *libc::__errno_location() != libc::EEXIST {
+                return fail(6);
+            }
+        }
+        if libc::syscall(libc::SYS_pivot_root, a.merged.as_ptr(), a.put_old.as_ptr()) != 0
+            || libc::chdir(root) != 0
+            || libc::umount2(c"/.fleetr-old".as_ptr(), libc::MNT_DETACH) != 0
+            || libc::rmdir(c"/.fleetr-old".as_ptr()) != 0
+        {
+            return fail(7);
+        }
+        let flags = libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV;
+        if libc::mount(
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            flags,
+            std::ptr::null(),
+        ) != 0
+        {
+            return fail(8);
+        }
+        libc::execve(a.exe.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        fail(9)
+    }
 }

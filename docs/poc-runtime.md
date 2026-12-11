@@ -69,3 +69,9 @@ WORKS | netlink bridge (in new netns) | ok, RTM_NEWLINK acked
   mapping) was not tested.
 - Hypothesis: the scheduled runner VM is the same image as this session. Verify by re-running the
   probe at the start of the runtime Issue (fleetr-project/fleetr-runtime#2).
+
+## Re-verification (fleetr-project/fleetr-runtime#2)
+- 2026-12-11, same kernel and hybrid cgroup layout: `tests/sandbox.rs` exercises PID/mount/UTS/IPC/cgroup
+  namespaces, overlayfs and the copy fallback, pivot_root, `/proc`, v1 memory/pids/cpu limits (the
+  memory limit OOM-kills a workload) and cleanup, as root. The hypothesis "the runner VM matches the
+  PoC session" held for this run. Pure-v2 limits remain untested here (hypothesis above).
