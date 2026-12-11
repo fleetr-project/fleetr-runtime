@@ -6,3 +6,5 @@ Part of [fleetr](https://github.com/fleetr-project/fleetr). Goals, rules and the
 [GOAL.md](https://github.com/fleetr-project/fleetr/blob/main/GOAL.md), [RULES.md](https://github.com/fleetr-project/fleetr/blob/main/RULES.md), [Issues](https://github.com/fleetr-project/fleetr/issues).
 
 Run the quality gate with `bash scripts/check.sh`.
+
+`fleetr_runtime::oci::write_layout` packages a static binary as a one-layer OCI image layout (no registry, no external tools). `testdata/workload.rs` is the static test workload: it prints its address, answers TCP connections on the given port, and exits 0 on SIGTERM.

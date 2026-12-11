@@ -13,6 +13,7 @@
 // shortcut: no network namespace (host networking) until Phase 2 networking.
 
 pub mod cgroup;
+pub mod oci;
 
 pub use cgroup::{Layout, Limits};
 
