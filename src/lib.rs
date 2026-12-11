@@ -28,6 +28,18 @@ use std::time::{Duration, Instant};
 const CGROUP_PARENT: &str = "fleetr";
 const STACK_SIZE: usize = 1 << 20;
 
+/// Held while copy mode has a rootfs file open for writing and across `clone`,
+/// so no child inherits a writable fd of an executable a sibling is about to
+/// execve (which fails with ETXTBSY). fleetr-runtime#5.
+// shortcut: only clones made by this crate take the lock; a fork elsewhere in
+// the process (e.g. std::process::Command) can still race a copy. Switch to
+// copying via O_CLOEXEC + a sealed memfd or overlay-only if that shows up.
+static CLONE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn clone_lock() -> std::sync::MutexGuard<'static, ()> {
+    CLONE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// What to run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Spec {
@@ -132,6 +144,7 @@ impl Runtime {
                 ))
             }
             RootfsMode::Copy => {
+                let _guard = clone_lock();
                 copy_tree(&spec.rootfs, &merged)?;
                 None
             }
@@ -172,6 +185,7 @@ impl Runtime {
             | libc::CLONE_NEWUTS
             | libc::CLONE_NEWIPC
             | libc::SIGCHLD;
+        let guard = clone_lock();
         // SAFETY: syscall boundary. The child gets a copy of this address space
         // (no CLONE_VM), so `stack` and `child` stay valid in it; the stack grows
         // down from its end. `child_main` only makes raw syscalls on data
@@ -184,8 +198,10 @@ impl Runtime {
                 (&mut child as *mut ChildData).cast(),
             )
         };
+        let clone_err = io::Error::last_os_error();
+        drop(guard);
         if pid < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(clone_err);
         }
         drop((sync_r, err_w));
 

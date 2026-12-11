@@ -238,3 +238,28 @@ fn rejects_duplicates_unknown_ids_and_bad_executables() {
     assert!(rt.list().is_empty());
     assert!(!state.join(&id).exists());
 }
+
+/// Regression for fleetr-runtime#5: concurrent copy-mode starts in one process
+/// must not hit ETXTBSY from a sibling clone inheriting a copy's write fd.
+#[test]
+fn concurrent_copy_starts_never_hit_etxtbsy() {
+    let Some(root) = rootfs() else { return };
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            std::thread::spawn(move || {
+                let name = format!("burst{t}");
+                let (mut rt, _) = runtime(&name);
+                rt.rootfs_mode = RootfsMode::Copy;
+                for i in 0..10 {
+                    let id = id(&format!("{name}-{i}"));
+                    rt.start(&id, &spec(root, "")).unwrap();
+                    assert_eq!(wait_exit(&rt, &id), 0);
+                    rt.stop(&id, Duration::ZERO).unwrap();
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+}
