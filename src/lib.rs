@@ -80,6 +80,9 @@ struct Container {
     pid: i32,
     cgroup: cgroup::Plan,
     dir: PathBuf,
+    /// Set once the process has been reaped. The pid may be recycled after
+    /// that, so it must never be signalled or waited on again.
+    reaped: Option<State>,
 }
 
 pub struct Runtime {
@@ -226,6 +229,7 @@ impl Runtime {
             pid,
             cgroup: cg,
             dir,
+            reaped: None,
         };
         if let Some(e) = failure {
             kill_and_reap(pid);
@@ -238,20 +242,28 @@ impl Runtime {
 
     /// Stop container `id` and remove it: SIGTERM, then SIGKILL after `grace`.
     /// Killing pid 1 tears down its PID namespace, so no process survives.
+    ///
+    /// If removing the cgroup or the state directory fails, the container stays
+    /// registered (as exited) and the error is returned, so the caller can call
+    /// `stop` again to retry the cleanup.
     pub fn stop(&mut self, id: &str, grace: Duration) -> io::Result<()> {
         let c = self
             .containers
-            .remove(id)
+            .get_mut(id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, id.to_string()))?;
-        // SAFETY: syscall boundary; `c.pid` is our unreaped child, so the pid
-        // cannot have been recycled.
-        unsafe { libc::kill(c.pid, libc::SIGTERM) };
-        let deadline = Instant::now() + grace;
-        while exit_state(c.pid) == State::Running && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        if c.reaped.is_none() {
+            // SAFETY: syscall boundary; `c.pid` is our unreaped child, so the
+            // pid cannot have been recycled.
+            unsafe { libc::kill(c.pid, libc::SIGTERM) };
+            let deadline = Instant::now() + grace;
+            while exit_state(c.pid) == State::Running && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            c.reaped = Some(kill_and_reap(c.pid));
         }
-        kill_and_reap(c.pid);
-        cleanup(&c)
+        cleanup(c)?;
+        self.containers.remove(id);
+        Ok(())
     }
 
     /// All containers, running or exited, sorted by id.
@@ -261,7 +273,7 @@ impl Runtime {
             .map(|(id, c)| Info {
                 id: id.clone(),
                 pid: c.pid,
-                state: exit_state(c.pid),
+                state: c.reaped.unwrap_or_else(|| exit_state(c.pid)),
             })
             .collect()
     }
@@ -280,7 +292,9 @@ impl Drop for Runtime {
     /// Never leak sandboxes: kill whatever is still registered.
     fn drop(&mut self) {
         for c in std::mem::take(&mut self.containers).into_values() {
-            kill_and_reap(c.pid);
+            if c.reaped.is_none() {
+                kill_and_reap(c.pid);
+            }
             let _ = cleanup(&c);
         }
     }
@@ -289,7 +303,10 @@ impl Drop for Runtime {
 fn cleanup(c: &Container) -> io::Result<()> {
     // Mounts lived in the container's mount namespace, gone with its processes.
     cgroup::remove(&c.cgroup)?;
-    std::fs::remove_dir_all(&c.dir)
+    match std::fs::remove_dir_all(&c.dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Exit state of child `pid`, left unreaped so its pid cannot be recycled.
@@ -311,11 +328,19 @@ fn exit_state(pid: i32) -> State {
     }
 }
 
-fn kill_and_reap(pid: i32) {
-    // SAFETY: syscall boundary; `pid` is our unreaped child.
+/// Kill and reap `pid`; returns how it ended (128 + signal when killed).
+fn kill_and_reap(pid: i32) -> State {
+    let mut status = 0;
+    // SAFETY: syscall boundary; `pid` is our unreaped child and `status` a
+    // valid out-parameter.
     unsafe {
         libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, std::ptr::null_mut(), 0);
+        libc::waitpid(pid, &mut status, 0);
+    }
+    if libc::WIFEXITED(status) {
+        State::Exited(libc::WEXITSTATUS(status))
+    } else {
+        State::Exited(128 + libc::WTERMSIG(status))
     }
 }
 
