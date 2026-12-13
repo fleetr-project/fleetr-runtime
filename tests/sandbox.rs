@@ -295,3 +295,72 @@ fn uses_own_namespaces() {
         "net namespace changed; update this test deliberately"
     );
 }
+
+/// Start and stop many containers with limits (so the memory controller
+/// charges them) and require every stop to succeed and leave no cgroup behind.
+/// Regression test for fleetr-project/fleetr-runtime#6 (EBUSY on cgroup rmdir).
+#[test]
+fn repeated_start_stop_leaves_no_cgroup() {
+    let Some(root) = rootfs() else { return };
+    let (mut rt, _) = runtime("loop");
+    let limits = Limits {
+        cpu_millis: 500,
+        memory_bytes: 64 << 20,
+        pids_max: 16,
+    };
+    for i in 0..200 {
+        let id = format!("{}-{i}", id("loop"));
+        let mut s = spec(root, "sleep");
+        s.limits = limits;
+        rt.start(&id, &s).unwrap();
+        let cg = rt.layout().plan("fleetr", &id, limits);
+        assert!(!cg.procs.is_empty(), "no cgroup controllers detected");
+        rt.stop(&id, Duration::ZERO)
+            .unwrap_or_else(|e| panic!("stop #{i} failed: {e}"));
+        assert!(rt.list().is_empty());
+        for p in &cg.procs {
+            assert!(
+                !p.parent().unwrap().exists(),
+                "cgroup left after stop #{i}: {}",
+                p.display()
+            );
+        }
+    }
+}
+
+/// When the cgroup cannot be removed (a stray child group keeps it busy), `stop`
+/// reports the error but keeps the container registered, and a second `stop`
+/// finishes the cleanup once the obstacle is gone.
+#[test]
+fn failed_cgroup_removal_can_be_retried() {
+    let Some(root) = rootfs() else { return };
+    let (mut rt, state) = runtime("retry");
+    let id = id("retry");
+    let limits = Limits {
+        cpu_millis: 500,
+        memory_bytes: 64 << 20,
+        pids_max: 16,
+    };
+    let mut s = spec(root, "sleep");
+    s.limits = limits;
+    rt.start(&id, &s).unwrap();
+    let cg = rt.layout().plan("fleetr", &id, limits);
+    assert!(!cg.procs.is_empty(), "no cgroup controllers detected");
+    let leaf = cg.procs[0].parent().unwrap().to_path_buf();
+    let obstacle = leaf.join("obstacle");
+    std::fs::create_dir(&obstacle).unwrap();
+
+    let err = rt.stop(&id, Duration::ZERO).unwrap_err();
+    assert!(err.to_string().contains("busy") || err.raw_os_error() == Some(libc::EBUSY));
+    let info = rt.list().pop().expect("container stays registered");
+    assert_eq!(info.id, id);
+    assert!(matches!(info.state, State::Exited(_)), "{:?}", info.state);
+
+    std::fs::remove_dir(&obstacle).unwrap();
+    rt.stop(&id, Duration::ZERO).unwrap();
+    assert!(rt.list().is_empty());
+    assert!(!state.join(&id).exists());
+    for p in &cg.procs {
+        assert!(!p.parent().unwrap().exists(), "{}", p.display());
+    }
+}
