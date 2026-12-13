@@ -263,3 +263,35 @@ fn concurrent_copy_starts_never_hit_etxtbsy() {
         t.join().unwrap();
     }
 }
+
+/// Pins the namespace set: a mutation that drops any one of them (or starts
+/// isolating the network) must fail here.
+#[test]
+fn uses_own_namespaces() {
+    let Some(root) = rootfs() else { return };
+    let (mut rt, _) = runtime("ns");
+    let id = id("ns");
+    rt.start(&id, &spec(root, "sleep")).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let pid = rt.list().pop().unwrap().pid;
+    let link = |who: &str, ns: &str| std::fs::read_link(format!("/proc/{who}/ns/{ns}"));
+    let mut differs = Vec::new();
+    for ns in ["pid", "mnt", "uts", "ipc", "cgroup"] {
+        let theirs = link(&pid.to_string(), ns).unwrap();
+        let ours = link("self", ns).unwrap();
+        if theirs == ours {
+            differs.push(ns);
+        }
+    }
+    // shortcut: host networking; revisit when the CNI-like network phase lands.
+    let net_same = link(&pid.to_string(), "net").unwrap() == link("self", "net").unwrap();
+    rt.stop(&id, Duration::ZERO).unwrap();
+    assert!(
+        differs.is_empty(),
+        "namespaces shared with host: {differs:?}"
+    );
+    assert!(
+        net_same,
+        "net namespace changed; update this test deliberately"
+    );
+}
