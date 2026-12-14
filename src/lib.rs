@@ -129,6 +129,16 @@ impl Runtime {
         if spec.args.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty args"));
         }
+        // The proc mount target is resolved on the host side before pivot_root,
+        // so a symlinked /proc in the image would escape the container root.
+        if std::fs::symlink_metadata(spec.rootfs.join("proc"))
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rootfs /proc is a symlink; refusing to mount proc through it",
+            ));
+        }
         let dir = self.state_dir.join(id);
         if dir.exists() {
             // Leftover from a crashed runtime; nothing runs from it any more.
@@ -415,7 +425,17 @@ fn decode_child_error(report: &[u8]) -> io::Error {
     let errno = i32::from_ne_bytes(report[1..5].try_into().expect("4 bytes"));
     let step = STEPS.get(report[0] as usize).copied().unwrap_or("?");
     let e = io::Error::from_raw_os_error(errno);
-    io::Error::new(e.kind(), format!("container setup: {step}: {e}"))
+    // shortcut: no fallback for a masked parent /proc. The kernel refuses a
+    // fresh proc mount (mnt_already_visible) when the parent proc has locked
+    // submounts over files or non-empty directories; an rbind of the parent
+    // proc would expose its PID namespace. Revisit if a safe fallback exists.
+    let hint = if step == "mount /proc" && errno == libc::EPERM {
+        " (hint: running in a non-init user namespace whose /proc has masked paths; \
+         the kernel refuses a fresh proc mount there, run the agent with an unmasked /proc)"
+    } else {
+        ""
+    };
+    io::Error::new(e.kind(), format!("container setup: {step}: {e}{hint}"))
 }
 
 struct ChildArgs {
