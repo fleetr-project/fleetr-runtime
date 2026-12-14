@@ -403,8 +403,8 @@ const STEPS: [&str; 10] = [
     "make / private",
     "mount rootfs",
     "mkdir put_old",
-    "pivot_root",
     "mount /proc",
+    "pivot_root",
     "execve",
 ];
 
@@ -518,25 +518,50 @@ extern "C" fn child_main(data: *mut libc::c_void) -> libc::c_int {
                 return fail(6);
             }
         }
-        if libc::syscall(libc::SYS_pivot_root, a.merged.as_ptr(), a.put_old.as_ptr()) != 0
-            || libc::chdir(root) != 0
-            || libc::umount2(c"/.fleetr-old".as_ptr(), libc::MNT_DETACH) != 0
-            || libc::rmdir(c"/.fleetr-old".as_ptr()) != 0
-        {
-            return fail(7);
-        }
+        // Mount proc into the new root before pivoting: once the old root is
+        // detached, the kernel refuses a fresh proc mount when the parent proc
+        // has locked submounts (mount_too_revealing). Same order as runc.
         let flags = libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV;
         if libc::mount(
             c"proc".as_ptr(),
-            c"/proc".as_ptr(),
+            a.proc_dir.as_ptr(),
             c"proc".as_ptr(),
             flags,
             std::ptr::null(),
         ) != 0
         {
+            return fail(7);
+        }
+        if libc::syscall(libc::SYS_pivot_root, a.merged.as_ptr(), a.put_old.as_ptr()) != 0
+            || libc::chdir(root) != 0
+            || libc::umount2(c"/.fleetr-old".as_ptr(), libc::MNT_DETACH) != 0
+            || libc::rmdir(c"/.fleetr-old".as_ptr()) != 0
+        {
             return fail(8);
         }
         libc::execve(a.exe.as_ptr(), argv.as_ptr(), envp.as_ptr());
         fail(9)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers passed to `fail(..)` in `child_main` must name the step that
+    /// actually failed: proc is mounted (7) before pivot_root (8).
+    #[test]
+    fn child_error_steps_match_setup_order() {
+        let msg = |step: u8| {
+            let mut r = [0u8; 5];
+            r[0] = step;
+            r[1..].copy_from_slice(&libc::EPERM.to_ne_bytes());
+            decode_child_error(&r).to_string()
+        };
+        assert!(msg(7).contains("mount /proc"), "{}", msg(7));
+        assert!(msg(8).contains("pivot_root"), "{}", msg(8));
+        assert!(msg(9).contains("execve"), "{}", msg(9));
+        let pos = |n: &str| STEPS.iter().position(|s| *s == n).unwrap();
+        assert!(pos("mount /proc") < pos("pivot_root"));
     }
 }
