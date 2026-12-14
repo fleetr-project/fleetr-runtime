@@ -364,3 +364,32 @@ fn failed_cgroup_removal_can_be_retried() {
         assert!(!p.parent().unwrap().exists(), "{}", p.display());
     }
 }
+
+/// A failing cgroup apply must make `start` return `Err` promptly, not hang
+/// (fleetr-runtime#9), and clean up after itself.
+#[test]
+fn failed_cgroup_apply_returns_err_instead_of_hanging() {
+    let Some(rootfs) = rootfs() else { return };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = id("apply-fails");
+    let rootfs = rootfs.to_path_buf();
+    std::thread::spawn(move || {
+        let (rt, dir) = runtime("apply-fails");
+        // A root that does not exist: creating the group directories fails.
+        let layout = fleetr_runtime::Layout::V2 {
+            root: dir.join("no-such-cgroup-root"),
+            controllers: vec![],
+        };
+        let mut rt = rt.with_cgroup_layout(layout);
+        let started = rt.start(&name, &spec(&rootfs, "sleep"));
+        let _ = tx.send((started.is_err(), rt.list().len(), dir.join(&name).exists()));
+    });
+    let (is_err, listed, leftover_dir) = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("start hung after a failed cgroup apply");
+    assert!(is_err, "start must fail when the cgroup cannot be set up");
+    assert_eq!(listed, 0, "a failed start must not stay registered");
+    // The child is killed and reaped (waitpid) before `start` returns, so a
+    // cleaned-up state dir shows the failure path ran to the end.
+    assert!(!leftover_dir, "a failed start must clean up its state dir");
+}

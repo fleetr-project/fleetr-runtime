@@ -164,6 +164,7 @@ impl Runtime {
 
         let args = ChildArgs {
             sync_r: sync_r.as_raw_fd(),
+            close: [sync_w.as_raw_fd(), err_r.as_raw_fd()],
             err_w: err_w.as_raw_fd(),
             log: log.as_raw_fd(),
             null: null.as_raw_fd(),
@@ -211,25 +212,30 @@ impl Runtime {
 
         let cg = self.layout.plan(CGROUP_PARENT, id, spec.limits);
         let joined = cgroup::apply(&cg, pid);
-        if joined.is_ok() {
-            // Release the child; it is now in its cgroup.
-            // SAFETY: syscall boundary; writes one byte from a live buffer.
-            unsafe { libc::write(sync_w.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
-        }
-        drop(sync_w);
-        let mut report = Vec::new();
-        let read = std::fs::File::from(err_r).read_to_end(&mut report);
-        let failure = match (joined, read) {
-            (Err(e), _) | (_, Err(e)) => Some(e),
-            // The pipe is close-on-exec: EOF without bytes means execve succeeded.
-            (Ok(()), Ok(_)) if report.is_empty() => None,
-            (Ok(()), Ok(_)) => Some(decode_child_error(&report)),
-        };
         let c = Container {
             pid,
             cgroup: cg,
             dir,
             reaped: None,
+        };
+        if let Err(e) = joined {
+            // The child is blocked waiting for the sync byte: do not wait for
+            // its report, kill it first.
+            kill_and_reap(pid);
+            let _ = cleanup(&c);
+            return Err(e);
+        }
+        // Release the child; it is now in its cgroup.
+        // SAFETY: syscall boundary; writes one byte from a live buffer.
+        unsafe { libc::write(sync_w.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        drop(sync_w);
+        let mut report = Vec::new();
+        let read = std::fs::File::from(err_r).read_to_end(&mut report);
+        let failure = match read {
+            Err(e) => Some(e),
+            // The pipe is close-on-exec: EOF without bytes means execve succeeded.
+            Ok(_) if report.is_empty() => None,
+            Ok(_) => Some(decode_child_error(&report)),
         };
         if let Some(e) = failure {
             kill_and_reap(pid);
@@ -281,6 +287,12 @@ impl Runtime {
     /// The file holding the container's stdout and stderr.
     pub fn log_path(&self, id: &str) -> Option<PathBuf> {
         self.containers.get(id).map(|c| c.dir.join("log"))
+    }
+
+    /// Replace the detected cgroup layout (tests force a failing one).
+    pub fn with_cgroup_layout(mut self, layout: Layout) -> Runtime {
+        self.layout = layout;
+        self
     }
 
     pub fn layout(&self) -> &Layout {
@@ -408,6 +420,9 @@ fn decode_child_error(report: &[u8]) -> io::Error {
 
 struct ChildArgs {
     sync_r: i32,
+    /// Parent-side pipe ends the child inherited; it closes them first so the
+    /// parent sees EOF on its pipes when the child dies, and vice versa.
+    close: [i32; 2],
     err_w: i32,
     log: i32,
     null: i32,
@@ -450,6 +465,8 @@ extern "C" fn child_main(data: *mut libc::c_void) -> libc::c_int {
     // SAFETY: syscall boundary for all calls below. Every pointer comes from a
     // CString or buffer owned by `a`, alive for the duration of the call.
     unsafe {
+        libc::close(a.close[0]);
+        libc::close(a.close[1]);
         let mut b = [0u8; 1];
         if libc::read(a.sync_r, b.as_mut_ptr().cast(), 1) != 1 {
             return fail(0);
