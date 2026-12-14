@@ -43,6 +43,11 @@ fn rootfs() -> Option<&'static Path> {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("workload");
         let root = dir.join("rootfs");
         std::fs::create_dir_all(&root).unwrap();
+        // A re-executed child (see `run_in_userns`) reuses the parent's build:
+        // rebuilding would replace the binary under concurrently running tests.
+        if std::env::var_os(USERNS_CHILD).is_some() && root.join("w").exists() {
+            return root;
+        }
         let src = dir.join("w.rs");
         std::fs::write(&src, WORKLOAD).unwrap();
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
@@ -392,4 +397,155 @@ fn failed_cgroup_apply_returns_err_instead_of_hanging() {
     // The child is killed and reaped (waitpid) before `start` returns, so a
     // cleaned-up state dir shows the failure path ran to the end.
     assert!(!leftover_dir, "a failed start must clean up its state dir");
+}
+
+/// Env var that marks the re-executed test binary running inside the new
+/// user + mount namespace.
+const USERNS_CHILD: &str = "FLEETR_TEST_USERNS_CHILD";
+
+/// Runs `test` (an exact test name of this binary) in a fresh mount namespace
+/// with a clean proc mounted, then in a non-init user namespace, so that the
+/// inherited `/proc` mount is locked, as in a nested sandbox. Returns the
+/// child's exit status and output.
+fn run_in_userns(test: &str, extra_setup: fn()) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(USERNS_CHILD, "1");
+    // SAFETY: runs in the forked child before exec, single-threaded, and only
+    // calls async-signal-safe libc functions (plus `extra_setup`, which also
+    // only makes syscalls).
+    unsafe {
+        cmd.pre_exec(move || {
+            let check = |rc: libc::c_int| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            };
+            check(libc::unshare(libc::CLONE_NEWNS))?;
+            check(libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            ))?;
+            check(libc::mount(
+                c"proc".as_ptr(),
+                c"/proc".as_ptr(),
+                c"proc".as_ptr(),
+                0,
+                std::ptr::null(),
+            ))?;
+            extra_setup();
+            check(libc::unshare(libc::CLONE_NEWUSER))?;
+            for (path, map) in [
+                (c"/proc/self/setgroups", &b"deny"[..]),
+                (c"/proc/self/uid_map", &b"0 0 1"[..]),
+                (c"/proc/self/gid_map", &b"0 0 1"[..]),
+            ] {
+                let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let n = libc::write(fd, map.as_ptr().cast(), map.len());
+                libc::close(fd);
+                if n != map.len() as isize {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    cmd.output().unwrap()
+}
+
+fn no_extra_setup() {}
+
+/// Body of the container run inside the user namespace: the workload must see
+/// its own proc (`procs=1`) and be able to read `/proc/sys/kernel/hostname`.
+#[test]
+fn proc_mounts_in_nested_user_namespace() {
+    if std::env::var_os(USERNS_CHILD).is_none() {
+        // Outer run: re-execute this very test inside the namespaces.
+        if rootfs().is_none() {
+            return;
+        }
+        let out = run_in_userns("proc_mounts_in_nested_user_namespace", no_extra_setup);
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let root = rootfs().expect("root inside the user namespace");
+    let (mut rt, _) = runtime("userns");
+    let id = id("userns");
+    rt.start(&id, &spec(root, "")).unwrap();
+    assert_eq!(wait_exit(&rt, &id), 0);
+    let log = std::fs::read_to_string(rt.log_path(&id).unwrap()).unwrap();
+    assert!(
+        log.contains(&format!("pid=1 host={id} procs=1 env=hi")),
+        "log: {log}"
+    );
+    rt.stop(&id, Duration::ZERO).unwrap();
+}
+
+/// Masks `/proc/interrupts` with a bind of `/dev/null` (Docker-style) before
+/// the user namespace is entered, which locks the mask.
+fn mask_proc_file() {
+    // SAFETY: syscall boundary; both paths are NUL-terminated literals.
+    unsafe {
+        libc::mount(
+            c"/dev/null".as_ptr(),
+            c"/proc/interrupts".as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        );
+    }
+}
+
+/// With a masked parent `/proc` the kernel refuses a fresh proc mount in any
+/// order. The runtime must say why instead of a bare EPERM.
+#[test]
+fn masked_parent_proc_gives_a_clear_error() {
+    if std::env::var_os(USERNS_CHILD).is_none() {
+        if rootfs().is_none() {
+            return;
+        }
+        let out = run_in_userns("masked_parent_proc_gives_a_clear_error", mask_proc_file);
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let root = rootfs().expect("root inside the user namespace");
+    let (mut rt, _) = runtime("masked");
+    let err = rt.start(&id("masked"), &spec(root, "")).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("mount /proc"), "{msg}");
+    assert!(msg.contains("masked paths"), "{msg}");
+}
+
+#[test]
+fn rejects_symlinked_proc_in_rootfs() {
+    let Some(root) = rootfs() else { return };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("symlink-proc-rootfs");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(root.join("w"), dir.join("w")).unwrap();
+    std::os::unix::fs::symlink("/tmp/x", dir.join("proc")).unwrap();
+    let (mut rt, _) = runtime("symproc");
+    let err = rt.start(&id("symproc"), &spec(&dir, "")).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert!(rt.list().is_empty());
 }
