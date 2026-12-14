@@ -23,8 +23,13 @@ pub struct Limits {
 /// Where the cgroup controllers live on this host (docs/poc-runtime.md).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Layout {
-    /// Unified hierarchy rooted here.
-    V2(PathBuf),
+    /// Unified hierarchy rooted at `root`. `controllers` are the runtime's
+    /// controllers (a subset of [`CONTROLLERS`]) that `root/cgroup.controllers`
+    /// lists; only those are enabled and limited (degrade, RULES.md #9).
+    V2 {
+        root: PathBuf,
+        controllers: Vec<&'static str>,
+    },
     /// One hierarchy per controller, `(controller, mount point)`. A hybrid
     /// host (v1 controllers plus an empty `unified` v2 mount) lands here.
     V1(Vec<(&'static str, PathBuf)>),
@@ -35,8 +40,13 @@ pub enum Layout {
 pub struct Plan {
     /// Group directories to create, parents first.
     pub dirs: Vec<PathBuf>,
-    /// `(file, value)` writes, in order, after the dirs exist.
+    /// `(file, value)` writes, in order, after the dirs exist. Any failure is an error.
     pub writes: Vec<(PathBuf, String)>,
+    /// cgroup v2 controller enables and limits, written in order after `writes`.
+    /// [`apply`] skips one that fails with ENOENT (controller not enabled for
+    /// this group) or EBUSY (a group with processes cannot delegate controllers,
+    /// the no-internal-process rule), so the container starts without that limit.
+    pub soft_writes: Vec<(PathBuf, String)>,
     /// `cgroup.procs` files the pid is written to.
     pub procs: Vec<PathBuf>,
 }
@@ -48,7 +58,17 @@ impl Layout {
     /// hybrid host because controllers bound to v1 are absent there.
     pub fn detect(root: &Path) -> Layout {
         if root.join("cgroup.controllers").is_file() {
-            return Layout::V2(root.to_path_buf());
+            let listed =
+                std::fs::read_to_string(root.join("cgroup.controllers")).unwrap_or_default();
+            let controllers = CONTROLLERS
+                .iter()
+                .copied()
+                .filter(|c| listed.split_whitespace().any(|l| l == *c))
+                .collect();
+            return Layout::V2 {
+                root: root.to_path_buf(),
+                controllers,
+            };
         }
         Layout::V1(
             CONTROLLERS
@@ -65,31 +85,38 @@ impl Layout {
         let mut plan = Plan {
             dirs: vec![],
             writes: vec![],
+            soft_writes: vec![],
             procs: vec![],
         };
         match self {
-            Layout::V2(root) => {
+            Layout::V2 { root, controllers } => {
                 let group = root.join(parent).join(name);
                 plan.dirs = vec![root.join(parent), group.clone()];
-                // Enable the controllers for children of the root and of `parent`.
-                // hypothesis: correct on a pure-v2 host; untested here (hybrid
-                // host). Verify with the PoC probe on a v2-only VM.
-                let enable = "+memory +pids +cpu".to_string();
-                plan.writes
-                    .push((root.join("cgroup.subtree_control"), enable.clone()));
-                plan.writes
-                    .push((root.join(parent).join("cgroup.subtree_control"), enable));
-                if limits.memory_bytes > 0 {
-                    plan.writes
+                let has = |c: &str| controllers.contains(&c);
+                // Enable the available controllers for children of the root and
+                // of `parent`; with none available there is nothing to write.
+                if !controllers.is_empty() {
+                    let enable = controllers
+                        .iter()
+                        .map(|c| format!("+{c}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    plan.soft_writes
+                        .push((root.join("cgroup.subtree_control"), enable.clone()));
+                    plan.soft_writes
+                        .push((root.join(parent).join("cgroup.subtree_control"), enable));
+                }
+                if limits.memory_bytes > 0 && has("memory") {
+                    plan.soft_writes
                         .push((group.join("memory.max"), limits.memory_bytes.to_string()));
                 }
-                if limits.pids_max > 0 {
-                    plan.writes
+                if limits.pids_max > 0 && has("pids") {
+                    plan.soft_writes
                         .push((group.join("pids.max"), limits.pids_max.to_string()));
                 }
-                if limits.cpu_millis > 0 {
+                if limits.cpu_millis > 0 && has("cpu") {
                     let quota = limits.cpu_millis * CPU_PERIOD_US / 1000;
-                    plan.writes
+                    plan.soft_writes
                         .push((group.join("cpu.max"), format!("{quota} {CPU_PERIOD_US}")));
                 }
                 plan.procs.push(group.join("cgroup.procs"));
@@ -134,6 +161,13 @@ pub fn apply(plan: &Plan, pid: i32) -> io::Result<()> {
     }
     for (file, value) in &plan.writes {
         std::fs::write(file, value).map_err(|e| ctx(e, file))?;
+    }
+    for (file, value) in &plan.soft_writes {
+        match std::fs::write(file, value) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EBUSY)) => {}
+            Err(e) => return Err(ctx(e, file)),
+            Ok(()) => {}
+        }
     }
     for file in &plan.procs {
         std::fs::write(file, pid.to_string()).map_err(|e| ctx(e, file))?;
@@ -185,7 +219,13 @@ mod tests {
     #[test]
     fn detects_pure_v2() {
         let t = tree(&["memory"], &["cgroup.controllers"]);
-        assert_eq!(Layout::detect(&t.0), Layout::V2(t.0.clone()));
+        assert_eq!(
+            Layout::detect(&t.0),
+            Layout::V2 {
+                root: t.0.clone(),
+                controllers: vec![]
+            }
+        );
     }
 
     #[test]
@@ -243,16 +283,98 @@ mod tests {
             memory_bytes: 0,
             pids_max: 10,
         };
-        let p = Layout::V2(r.into()).plan("fleetr", "c1", limits);
+        let layout = Layout::V2 {
+            root: r.into(),
+            controllers: vec!["memory", "pids", "cpu"],
+        };
+        let p = layout.plan("fleetr", "c1", limits);
         assert_eq!(p.dirs, vec![r.join("fleetr"), r.join("fleetr/c1")]);
         assert_eq!(
-            p.writes[2..],
+            p.soft_writes[..2],
+            [
+                (
+                    r.join("cgroup.subtree_control"),
+                    "+memory +pids +cpu".into()
+                ),
+                (
+                    r.join("fleetr/cgroup.subtree_control"),
+                    "+memory +pids +cpu".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            p.soft_writes[2..],
             [
                 (r.join("fleetr/c1/pids.max"), "10".into()),
                 (r.join("fleetr/c1/cpu.max"), "150000 100000".into()),
             ]
         );
         assert_eq!(p.procs, vec![r.join("fleetr/c1/cgroup.procs")]);
+    }
+
+    #[test]
+    fn v2_without_controllers_plans_no_enable_or_limit_writes() {
+        let t = tree(&[], &[]);
+        std::fs::write(t.0.join("cgroup.controllers"), "\n").unwrap();
+        let layout = Layout::detect(&t.0);
+        let limits = Limits {
+            cpu_millis: 500,
+            memory_bytes: 1 << 20,
+            pids_max: 8,
+        };
+        let p = layout.plan("fleetr", "c1", limits);
+        assert!(p.writes.is_empty() && p.soft_writes.is_empty(), "{p:?}");
+        assert_eq!(p.procs, vec![t.0.join("fleetr/c1/cgroup.procs")]);
+    }
+
+    #[test]
+    fn v2_enables_and_limits_only_listed_controllers() {
+        let t = tree(&[], &[]);
+        // Unlisted names are ignored; only memory and pids are known and listed.
+        std::fs::write(t.0.join("cgroup.controllers"), "cpuset io memory pids\n").unwrap();
+        let layout = Layout::detect(&t.0);
+        let limits = Limits {
+            cpu_millis: 500,
+            memory_bytes: 4096,
+            pids_max: 8,
+        };
+        let p = layout.plan("fleetr", "c1", limits);
+        let g = t.0.join("fleetr/c1");
+        assert_eq!(
+            p.soft_writes,
+            vec![
+                (t.0.join("cgroup.subtree_control"), "+memory +pids".into()),
+                (
+                    t.0.join("fleetr/cgroup.subtree_control"),
+                    "+memory +pids".into()
+                ),
+                (g.join("memory.max"), "4096".into()),
+                (g.join("pids.max"), "8".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_skips_unavailable_v2_writes_but_not_hard_failures() {
+        let t = tree(&["fleetr/c1"], &[]);
+        let g = t.0.join("fleetr/c1");
+        let plan = Plan {
+            dirs: vec![],
+            writes: vec![],
+            // Missing file: ENOENT, skipped. Directory as file: EISDIR, fatal.
+            soft_writes: vec![(g.join("missing/memory.max"), "1".into())],
+            procs: vec![g.join("cgroup.procs")],
+        };
+        apply(&plan, 7).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(g.join("cgroup.procs")).unwrap(),
+            "7"
+        );
+        let bad = Plan {
+            soft_writes: vec![(g.clone(), "1".into())],
+            ..plan
+        };
+        assert!(apply(&bad, 7).is_err());
     }
 
     #[test]
