@@ -1,3 +1,8 @@
+//! Linux-only integration test (needs Linux namespaces/mounts/cgroups); on non-Linux targets the
+//! crate compiles with the stub Runtime and this file is empty
+//! (fleetr-runtime#13).
+#![cfg(target_os = "linux")]
+
 //! End-to-end sandbox tests. They need root (namespaces, mounts, cgroups) and
 //! skip with a message otherwise. The workload is a static binary compiled
 //! here with `rustc -C target-feature=+crt-static`, placed alone in a rootfs.

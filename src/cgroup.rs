@@ -11,6 +11,8 @@ use std::time::Duration;
 const CONTROLLERS: [&str; 3] = ["memory", "pids", "cpu"];
 /// CFS period used for CPU quotas, in microseconds.
 const CPU_PERIOD_US: u64 = 100_000;
+/// `EBUSY` errno, spelled out so this module needs no libc (see `apply`).
+const EBUSY: i32 = 16;
 
 /// Resource limits for one container. Zero means "no limit".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -164,7 +166,12 @@ pub fn apply(plan: &Plan, pid: i32) -> io::Result<()> {
     }
     for (file, value) in &plan.soft_writes {
         match std::fs::write(file, value) {
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EBUSY)) => {}
+            // ENOENT (controller not enabled for this group) and EBUSY
+            // (no-internal-process rule) are soft failures. Matched by kind
+            // and raw errno so this module needs no libc and stays portable
+            // (EBUSY is 16 on Linux and macOS; cgroupfs only exists on
+            // Linux, where the value is exact).
+            Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(EBUSY) => {}
             Err(e) => return Err(ctx(e, file)),
             Ok(()) => {}
         }
