@@ -549,3 +549,47 @@ fn rejects_symlinked_proc_in_rootfs() {
     assert!(err.to_string().contains("symlink"), "{err}");
     assert!(rt.list().is_empty());
 }
+
+/// fleetr-runtime#12: a container started by one `Runtime` is re-adopted by
+/// a new `Runtime` on the same state dir after the first dies without
+/// cleanup (`mem::forget` skips `Drop`, like an agent SIGKILL): listed
+/// Running with the same pid, spec and log reachable, its id refused for a
+/// new start, and `stop` on the new instance terminates it.
+#[test]
+fn readopts_container_after_runtime_death() {
+    let Some(root) = rootfs() else { return };
+    let (mut rt, state) = runtime("readopt");
+    let id = id("readopt");
+    let s = spec(root, "sleep");
+    rt.start(&id, &s).unwrap();
+    let pid = rt.list().pop().unwrap().pid;
+    assert!(state.join(&id).join("record.json").exists());
+    std::mem::forget(rt);
+
+    let mut rt = Runtime::new(&state).unwrap();
+    let info = rt.list().pop().expect("adopted container is listed");
+    assert_eq!(info.id, id);
+    assert_eq!(info.pid, pid);
+    assert_eq!(info.state, State::Running);
+    assert_eq!(rt.spec(&id), Some(&s));
+    assert!(rt.log_path(&id).unwrap().exists());
+    // The adopted id cannot be reused while it is still running.
+    let dup = rt.start(&id, &s).unwrap_err();
+    assert_eq!(dup.kind(), ErrorKind::AlreadyExists);
+    assert!(state.join(&id).join("record.json").exists());
+
+    rt.stop(&id, Duration::from_secs(2)).unwrap();
+    assert!(rt.list().is_empty());
+    assert!(!state.join(&id).exists());
+    // The process is gone or a zombie: it is still this test process's
+    // child (the forgotten runtime never reaped it), so reap it here; in a
+    // real agent restart its parent is init, which reaps it.
+    let mut status = 0;
+    // SAFETY: `pid` is our child; waitpid reaps it (or fails if already gone).
+    let reaped = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    assert!(reaped == pid || reaped == -1, "waitpid returned {reaped}");
+    if reaped == 0 {
+        // Still running would mean stop did not terminate it.
+        panic!("adopted container pid {pid} still running after stop");
+    }
+}

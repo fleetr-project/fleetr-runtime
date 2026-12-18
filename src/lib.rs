@@ -7,9 +7,12 @@
 //!
 //! This crate is the syscall boundary, so it does I/O; the decision logic that
 //! can be pure (cgroup layout and limit plan) lives in [`cgroup`].
-// shortcut: the container table lives in memory, so a restarted runtime loses
-// track of running containers; persist it under the state dir when the agent
-// must survive restarts.
+//!
+//! Each container gets a persisted record (`<state_dir>/<id>/record.json`:
+//! pid, the process start-time identity from `/proc/<pid>/stat`, and its
+//! [`Spec`]), written before the container is released to run. A new
+//! [`Runtime`] on the same state dir re-adopts those records, so containers
+//! survive an agent restart instead of being orphaned (fleetr-runtime#12).
 // shortcut: no network namespace (host networking) until Phase 2 networking.
 
 pub mod cgroup;
@@ -21,7 +24,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -55,7 +58,9 @@ pub struct Spec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Running,
-    /// Exit code, or 128 + signal number if killed by a signal.
+    /// Exit code, or 128 + signal number if killed by a signal. `-1` means
+    /// the exit status was never observed: an adopted container (see
+    /// [`Runtime::new`]) is not our child, so it cannot be waited on.
     Exited(i32),
 }
 
@@ -78,11 +83,249 @@ pub enum RootfsMode {
 
 struct Container {
     pid: i32,
+    /// Process start time from `/proc/<pid>/stat` at start/adoption. Together
+    /// with the pid it identifies the process across pid reuse: a live pid
+    /// whose start time differs is a different process and must never be
+    /// signalled.
+    start_time: u64,
+    /// True when re-adopted from a persisted record after a restart: the pid
+    /// is not our child, so `waitid`/`waitpid` fail with `ECHILD` and state
+    /// and stop poll identity-checked liveness instead of reaping.
+    adopted: bool,
+    spec: Spec,
     cgroup: cgroup::Plan,
     dir: PathBuf,
-    /// Set once the process has been reaped. The pid may be recycled after
-    /// that, so it must never be signalled or waited on again.
+    /// Set once the process has been reaped (or, for adopted containers,
+    /// proven gone). The pid may be recycled after that, so it must never
+    /// be signalled or waited on again.
     reaped: Option<State>,
+}
+
+/// Persisted per-container record file inside `<state_dir>/<id>/`.
+const RECORD_FILE: &str = "record.json";
+
+/// What [`Runtime::new`] needs to re-adopt a container after a restart.
+struct Record {
+    pid: i32,
+    start_time: u64,
+    spec: Spec,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && !id.contains(['/', '\0']) && !id.starts_with('.')
+}
+
+/// Parse `/proc/<pid>/stat`: the process state letter (field 3) and start
+/// time in clock ticks since boot (field 22). `comm` (field 2) is in
+/// parentheses and may itself contain spaces and parentheses, so fields are
+/// counted from the last `)`.
+fn parse_proc_stat(stat: &str) -> Option<(char, u64)> {
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Fields 4..=21 (18 fields) follow the state; field 22 (starttime) is next.
+    let start_time = fields.nth(18)?.parse().ok()?;
+    Some((state, start_time))
+}
+
+/// `(state, start_time)` of `pid` from `/proc`, or `None` if it is gone.
+fn proc_identity(pid: i32) -> Option<(char, u64)> {
+    parse_proc_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// True only if `pid` is still the very process the record was written for:
+/// alive, not a zombie, and with the recorded start time. A recycled pid
+/// (identity mismatch) is never alive by this test, so it is never
+/// signalled.
+fn identity_alive(pid: i32, start_time: u64) -> bool {
+    matches!(proc_identity(pid), Some((state, t)) if t == start_time && !matches!(state, 'Z' | 'X' | 'x'))
+}
+
+fn encode_record(record: &Record) -> Vec<u8> {
+    let rootfs = match record.spec.rootfs.to_str() {
+        Some(s) => serde_json::json!(s),
+        // Non-UTF-8 paths round-trip as a byte array.
+        None => serde_json::json!(record.spec.rootfs.as_os_str().as_bytes()),
+    };
+    serde_json::to_vec(&serde_json::json!({
+        "pid": record.pid,
+        "start_time": record.start_time,
+        "spec": {
+            "rootfs": rootfs,
+            "args": record.spec.args,
+            "env": record.spec.env,
+            "limits": {
+                "cpu_millis": record.spec.limits.cpu_millis,
+                "memory_bytes": record.spec.limits.memory_bytes,
+                "pids_max": record.spec.limits.pids_max,
+            },
+        },
+    }))
+    .expect("record is plain JSON data")
+}
+
+fn decode_record(bytes: &[u8]) -> io::Result<Record> {
+    let bad = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt container record: {what}"),
+        )
+    };
+    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| bad(&e.to_string()))?;
+    let pid = v["pid"]
+        .as_i64()
+        .filter(|p| *p > 1 && *p <= i32::MAX as i64);
+    let pid = pid.ok_or_else(|| bad("pid"))? as i32;
+    let start_time = v["start_time"]
+        .as_u64()
+        .filter(|t| *t > 0)
+        .ok_or_else(|| bad("start_time"))?;
+    let spec = &v["spec"];
+    let rootfs = match &spec["rootfs"] {
+        serde_json::Value::String(s) => PathBuf::from(s),
+        serde_json::Value::Array(bytes) => {
+            let bytes: Option<Vec<u8>> = bytes
+                .iter()
+                .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+                .collect();
+            PathBuf::from(std::ffi::OsString::from_vec(
+                bytes.ok_or_else(|| bad("spec.rootfs"))?,
+            ))
+        }
+        _ => return Err(bad("spec.rootfs")),
+    };
+    let strings = |v: &serde_json::Value| -> Option<Vec<String>> {
+        v.as_array()?
+            .iter()
+            .map(|s| s.as_str().map(str::to_string))
+            .collect()
+    };
+    let args = strings(&spec["args"])
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| bad("spec.args"))?;
+    let env_obj = spec["env"].as_object().ok_or_else(|| bad("spec.env"))?;
+    let mut env = BTreeMap::new();
+    for (k, val) in env_obj {
+        env.insert(
+            k.clone(),
+            val.as_str().ok_or_else(|| bad("spec.env"))?.to_string(),
+        );
+    }
+    let limit = |name: &str| -> io::Result<u64> {
+        match &spec["limits"][name] {
+            serde_json::Value::Null => Ok(0),
+            v => v.as_u64().ok_or_else(|| bad("spec.limits")),
+        }
+    };
+    Ok(Record {
+        pid,
+        start_time,
+        spec: Spec {
+            rootfs,
+            args,
+            env,
+            limits: Limits {
+                cpu_millis: limit("cpu_millis")?,
+                memory_bytes: limit("memory_bytes")?,
+                pids_max: limit("pids_max")?,
+            },
+        },
+    })
+}
+
+/// Write `record` to `<dir>/record.json` atomically: tmp file, fsync,
+/// rename, fsync the directory, so a crash never leaves a torn record.
+fn write_record(dir: &Path, record: &Record) -> io::Result<()> {
+    use std::io::Write;
+    let tmp = dir.join(format!("{RECORD_FILE}.tmp-{}", std::process::id()));
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(&encode_record(record))?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, dir.join(RECORD_FILE))?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// The record in `dir`: `Ok(None)` if there is none, `Err` if one exists
+/// but is corrupt (the caller must not treat that as proven dead).
+fn read_record(dir: &Path) -> io::Result<Option<Record>> {
+    match std::fs::read(dir.join(RECORD_FILE)) {
+        Ok(bytes) => decode_record(&bytes).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Re-adopt every container recorded under `state_dir`. A record whose pid
+/// is alive with a matching identity is registered running; a dead or
+/// recycled pid is registered exited (never signalled) so its logs and
+/// state dir stay reachable until `stop`. Corrupt records are skipped with
+/// a warning, leaving their directory in place, and never fail adoption of
+/// the valid containers.
+fn adopt(state_dir: &Path, layout: &Layout) -> BTreeMap<String, Container> {
+    let mut containers = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(state_dir) else {
+        return containers;
+    };
+    for entry in entries.flatten() {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let dir = entry.path();
+        if !valid_id(&id) || !dir.is_dir() {
+            continue;
+        }
+        let record = match read_record(&dir) {
+            Ok(Some(record)) => record,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("fleetr-runtime: skipping container {id:?}: {e}");
+                continue;
+            }
+        };
+        let alive = identity_alive(record.pid, record.start_time);
+        containers.insert(
+            id.clone(),
+            Container {
+                pid: record.pid,
+                start_time: record.start_time,
+                adopted: true,
+                cgroup: layout.plan(CGROUP_PARENT, &id, record.spec.limits),
+                spec: record.spec,
+                dir,
+                reaped: if alive { None } else { Some(State::Exited(-1)) },
+            },
+        );
+    }
+    containers
+}
+
+/// Current state of a registered container.
+fn container_state(c: &Container) -> State {
+    if let Some(state) = c.reaped {
+        return state;
+    }
+    if c.adopted {
+        if identity_alive(c.pid, c.start_time) {
+            State::Running
+        } else {
+            State::Exited(-1)
+        }
+    } else {
+        exit_state(c.pid)
+    }
+}
+
+/// Poll until the adopted container's process is gone (or its pid was
+/// recycled, which also means our process is gone) or `deadline` passes.
+fn wait_adopted_gone(c: &Container, deadline: Instant) -> bool {
+    loop {
+        if !identity_alive(c.pid, c.start_time) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 pub struct Runtime {
@@ -228,6 +471,13 @@ impl Runtime {
     /// cgroup layout and whether overlayfs can actually be used with
     /// upper/work dirs under `state_dir` (see [`choose_rootfs_mode`]);
     /// otherwise containers get a copied rootfs.
+    ///
+    /// Containers recorded under `state_dir` by a previous runtime are
+    /// re-adopted (see the module docs): still-running ones list as
+    /// [`State::Running`] and can be stopped and read logs from, dead or
+    /// pid-recycled ones list as `Exited(-1)` and are never signalled.
+    /// Construct at most one live `Runtime` per state dir: a second one
+    /// would adopt (and on drop, kill) the first one's containers.
     pub fn new(state_dir: impl Into<PathBuf>) -> io::Result<Runtime> {
         let state_dir = state_dir.into();
         std::fs::create_dir_all(&state_dir)?;
@@ -239,11 +489,13 @@ impl Runtime {
         let probe_ok = overlay_listed
             && state_fs_type != Some(OVERLAYFS_MAGIC)
             && overlay_mount_works(&state_dir);
+        let layout = Layout::detect(Path::new("/sys/fs/cgroup"));
+        let containers = adopt(&state_dir, &layout);
         Ok(Runtime {
             rootfs_mode: choose_rootfs_mode(overlay_listed, state_fs_type, probe_ok),
             state_dir,
-            layout: Layout::detect(Path::new("/sys/fs/cgroup")),
-            containers: BTreeMap::new(),
+            layout,
+            containers,
         })
     }
 
@@ -253,7 +505,7 @@ impl Runtime {
         if self.containers.contains_key(id) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, id.to_string()));
         }
-        if id.is_empty() || id.len() > 64 || id.contains(['/', '\0']) || id.starts_with('.') {
+        if !valid_id(id) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("bad container id {id:?}"),
@@ -274,8 +526,28 @@ impl Runtime {
         }
         let dir = self.state_dir.join(id);
         if dir.exists() {
-            // Leftover from a crashed runtime; nothing runs from it any more.
-            std::fs::remove_dir_all(&dir)?;
+            match read_record(&dir)? {
+                // A recorded container is still running (started by a
+                // previous runtime and not adopted here, e.g. recorded
+                // after this runtime was constructed): never delete its
+                // state dir from under it.
+                Some(record) if identity_alive(record.pid, record.start_time) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "{id}: recorded container pid {} is still running",
+                            record.pid
+                        ),
+                    ));
+                }
+                // Record proven dead or pid-recycled, or no record at all
+                // (leftover from before records existed, or a crash before
+                // the record was written, when the child was still blocked
+                // on the sync pipe and died with its parent): safe to
+                // delete. A corrupt record returns `Err` above instead,
+                // since it cannot prove the container is dead.
+                _ => std::fs::remove_dir_all(&dir)?,
+            }
         }
         let merged = dir.join("rootfs");
         std::fs::create_dir_all(&merged)?;
@@ -354,13 +626,38 @@ impl Runtime {
         drop((sync_r, err_w));
 
         let cg = self.layout.plan(CGROUP_PARENT, id, spec.limits);
-        let joined = cgroup::apply(&cg, pid);
+        // Persist the record before releasing the child: it is still
+        // blocked on the sync pipe, so no crash window leaves a running
+        // container without a record (a crash before this point closes
+        // the pipe and the child exits without running).
+        let start_time = proc_identity(pid).map(|(_, t)| t);
         let c = Container {
             pid,
+            start_time: start_time.unwrap_or(0),
+            adopted: false,
+            spec: spec.clone(),
             cgroup: cg,
             dir,
             reaped: None,
         };
+        let recorded = start_time
+            .ok_or_else(|| io::Error::other("cannot read container identity from /proc"))
+            .and_then(|start_time| {
+                write_record(
+                    &c.dir,
+                    &Record {
+                        pid,
+                        start_time,
+                        spec: spec.clone(),
+                    },
+                )
+            });
+        if let Err(e) = recorded {
+            kill_and_reap(pid);
+            let _ = cleanup(&c);
+            return Err(e);
+        }
+        let joined = cgroup::apply(&c.cgroup, pid);
         if let Err(e) = joined {
             // The child is blocked waiting for the sync byte: do not wait for
             // its report, kill it first.
@@ -404,7 +701,9 @@ impl Runtime {
             .containers
             .get_mut(id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, id.to_string()))?;
-        if c.reaped.is_none() {
+        if c.reaped.is_none() && c.adopted {
+            c.reaped = Some(stop_adopted(c, grace)?);
+        } else if c.reaped.is_none() {
             // SAFETY: syscall boundary; `c.pid` is our unreaped child, so the
             // pid cannot have been recycled.
             unsafe { libc::kill(c.pid, libc::SIGTERM) };
@@ -426,7 +725,7 @@ impl Runtime {
             .map(|(id, c)| Info {
                 id: id.clone(),
                 pid: c.pid,
-                state: c.reaped.unwrap_or_else(|| exit_state(c.pid)),
+                state: container_state(c),
             })
             .collect()
     }
@@ -434,6 +733,13 @@ impl Runtime {
     /// The file holding the container's stdout and stderr.
     pub fn log_path(&self, id: &str) -> Option<PathBuf> {
         self.containers.get(id).map(|c| c.dir.join("log"))
+    }
+
+    /// The spec container `id` was started with, including for containers
+    /// re-adopted after a restart (recovered from the persisted record),
+    /// so callers can rebuild their own tables from it.
+    pub fn spec(&self, id: &str) -> Option<&Spec> {
+        self.containers.get(id).map(|c| &c.spec)
     }
 
     /// Replace the detected cgroup layout (tests force a failing one).
@@ -451,12 +757,50 @@ impl Drop for Runtime {
     /// Never leak sandboxes: kill whatever is still registered.
     fn drop(&mut self) {
         for c in std::mem::take(&mut self.containers).into_values() {
-            if c.reaped.is_none() {
+            if c.reaped.is_none() && c.adopted {
+                // Not our child: signal only while the identity still
+                // matches, then poll briefly instead of reaping.
+                if identity_alive(c.pid, c.start_time) {
+                    // SAFETY: syscall boundary; identity just verified.
+                    unsafe { libc::kill(c.pid, libc::SIGKILL) };
+                    wait_adopted_gone(&c, Instant::now() + Duration::from_secs(2));
+                }
+            } else if c.reaped.is_none() {
                 kill_and_reap(c.pid);
             }
             let _ = cleanup(&c);
         }
     }
+}
+
+/// Stop an adopted container: SIGTERM, then SIGKILL after `grace`, polling
+/// identity-checked liveness instead of reaping (it is not our child).
+/// Never signals a pid whose identity no longer matches the record. The
+/// exit status cannot be observed, so the result is `Exited(-1)`. If the
+/// process is still alive 5s after SIGKILL (e.g. uninterruptible sleep),
+/// returns `TimedOut` and the container stays registered for a retry.
+fn stop_adopted(c: &Container, grace: Duration) -> io::Result<State> {
+    if identity_alive(c.pid, c.start_time) {
+        // SAFETY: syscall boundary; identity just verified. A race with the
+        // process exiting and the pid being recycled inside this window
+        // cannot be fully excluded without pidfds; the window is the same
+        // one every pid-based runtime has, and start-time checks shrink it
+        // to the microseconds between the check and the signal.
+        unsafe { libc::kill(c.pid, libc::SIGTERM) };
+        if !wait_adopted_gone(c, Instant::now() + grace) {
+            if identity_alive(c.pid, c.start_time) {
+                // SAFETY: syscall boundary; identity just verified.
+                unsafe { libc::kill(c.pid, libc::SIGKILL) };
+            }
+            if !wait_adopted_gone(c, Instant::now() + Duration::from_secs(5)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("adopted container pid {} did not die after SIGKILL", c.pid),
+                ));
+            }
+        }
+    }
+    Ok(State::Exited(-1))
 }
 
 fn cleanup(c: &Container) -> io::Result<()> {
@@ -805,6 +1149,154 @@ mod tests {
         }
         force_remove(&state_dir);
         assert!(leftovers.is_empty(), "probe dirs leaked: {leftovers:?}");
+    }
+
+    #[test]
+    fn parse_proc_stat_handles_comm_with_spaces_and_parens() {
+        // Fields after comm: state (3), fields 4..=21, then starttime (22).
+        let tail = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 99";
+        assert_eq!(
+            parse_proc_stat(&format!("123 (w) {tail}")),
+            Some(('S', 424242))
+        );
+        assert_eq!(
+            parse_proc_stat(&format!("123 (my (odd) proc) {tail}")),
+            Some(('S', 424242))
+        );
+        assert_eq!(parse_proc_stat("123 (w) S 1 2"), None);
+        assert_eq!(parse_proc_stat("garbage"), None);
+        // Our own identity is readable and stable.
+        let pid = std::process::id() as i32;
+        let (_, t) = proc_identity(pid).unwrap();
+        assert!(identity_alive(pid, t));
+        assert!(!identity_alive(pid, t + 1), "recycled pid must not match");
+    }
+
+    fn sample_record(pid: i32, start_time: u64) -> Record {
+        Record {
+            pid,
+            start_time,
+            spec: Spec {
+                rootfs: PathBuf::from("/images/app"),
+                args: vec!["/w".into(), "sleep".into()],
+                env: [("GREETING".to_string(), "hi".to_string())].into(),
+                limits: Limits {
+                    cpu_millis: 500,
+                    memory_bytes: 64 << 20,
+                    pids_max: 16,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn record_round_trips_and_corrupt_records_are_rejected() {
+        let record = sample_record(4321, 98765);
+        let decoded = decode_record(&encode_record(&record)).unwrap();
+        assert_eq!(decoded.pid, 4321);
+        assert_eq!(decoded.start_time, 98765);
+        assert_eq!(decoded.spec, record.spec);
+        for corrupt in [
+            &b"not json"[..],
+            br#"{"pid":0,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{}}}"#,
+            br#"{"pid":5,"start_time":0,"spec":{"rootfs":"/r","args":["/w"],"env":{}}}"#,
+            br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":[],"env":{}}}"#,
+            br#"{"pid":5,"start_time":1}"#,
+        ] {
+            assert_eq!(
+                decode_record(corrupt).map(|_| ()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{}",
+                String::from_utf8_lossy(corrupt)
+            );
+        }
+    }
+
+    fn adoption_state_dir(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fleetr-runtime-12-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plant_record(state_dir: &Path, id: &str, record: &Record) {
+        let dir = state_dir.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log"), "hello\n").unwrap();
+        write_record(&dir, record).unwrap();
+    }
+
+    /// fleetr-runtime#12: dead and pid-recycled records are adopted as
+    /// exited and never signalled (the recycled pid here is this test
+    /// process itself, so a signalling bug kills the test), a corrupt
+    /// record is skipped without blocking the others and left in place.
+    #[test]
+    fn adoption_skips_corrupt_and_never_signals_recycled_pid() {
+        let state_dir = adoption_state_dir("adopt");
+        let own_pid = std::process::id() as i32;
+        let (_, own_start) = proc_identity(own_pid).unwrap();
+        plant_record(
+            &state_dir,
+            "recycled",
+            &sample_record(own_pid, own_start + 1),
+        );
+        plant_record(&state_dir, "dead", &sample_record(i32::MAX - 1, 12345));
+        let corrupt_dir = state_dir.join("corrupt");
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        std::fs::write(corrupt_dir.join(RECORD_FILE), "not json").unwrap();
+
+        let mut rt = Runtime::new(&state_dir).unwrap();
+        let listed: Vec<_> = rt.list().into_iter().map(|i| (i.id, i.state)).collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("dead".to_string(), State::Exited(-1)),
+                ("recycled".to_string(), State::Exited(-1)),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(rt.log_path("recycled").unwrap()).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(rt.spec("dead").unwrap().args, vec!["/w", "sleep"]);
+        // Stopping the recycled record must not signal this process.
+        rt.stop("recycled", Duration::ZERO).unwrap();
+        rt.stop("dead", Duration::ZERO).unwrap();
+        assert!(rt.list().is_empty());
+        assert!(!state_dir.join("recycled").exists());
+        // The corrupt record was left in place, and start refuses to
+        // delete a leftover it cannot prove dead.
+        assert!(corrupt_dir.join(RECORD_FILE).exists());
+        let spec = sample_record(2, 1).spec;
+        let err = rt.start("corrupt", &spec).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(corrupt_dir.join(RECORD_FILE).exists());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// fleetr-runtime#12: `start` refuses to reuse the id of a recorded
+    /// container that is still running, instead of deleting its state dir.
+    /// The record is planted after construction (so it was not adopted)
+    /// and points at this test process with its true identity.
+    #[test]
+    fn start_refuses_id_of_still_running_recorded_container() {
+        let state_dir = adoption_state_dir("live-leftover");
+        let mut rt = Runtime::new(&state_dir).unwrap();
+        let own_pid = std::process::id() as i32;
+        let (_, own_start) = proc_identity(own_pid).unwrap();
+        plant_record(&state_dir, "live", &sample_record(own_pid, own_start));
+        let spec = sample_record(2, 1).spec;
+        let err = rt.start("live", &spec).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(state_dir.join("live").join(RECORD_FILE).exists());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 
     #[test]
