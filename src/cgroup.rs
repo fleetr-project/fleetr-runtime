@@ -13,6 +13,11 @@ const CONTROLLERS: [&str; 3] = ["memory", "pids", "cpu"];
 const CPU_PERIOD_US: u64 = 100_000;
 /// `EBUSY` errno, spelled out so this module needs no libc (see `apply`).
 const EBUSY: i32 = 16;
+/// Pin the hand-spelled value to libc's on the only platform with cgroupfs,
+/// so a wrong edit fails compilation instead of silently breaking the
+/// soft-write path in `apply`.
+#[cfg(target_os = "linux")]
+const _: () = assert!(EBUSY == libc::EBUSY);
 
 /// Resource limits for one container. Zero means "no limit".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

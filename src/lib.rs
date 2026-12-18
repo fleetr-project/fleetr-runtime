@@ -42,6 +42,7 @@ mod stub;
 #[cfg(not(target_os = "linux"))]
 pub use stub::Runtime;
 
+/// What to run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Spec {
     /// Directory used read-only as the container's root (an unpacked image).
