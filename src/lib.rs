@@ -124,6 +124,31 @@ fn fs_type(path: &Path) -> Option<i64> {
     Some(buf.f_type as i64)
 }
 
+/// Remove a directory tree even when it contains mode-000 directories.
+/// A failed overlay mount leaves `work/work` at mode 000; without DAC
+/// override (restricted container, unprivileged user namespace) plain
+/// `remove_dir_all` cannot traverse it and leaks the tree. The owner can
+/// still chmod it back, so chmod each directory `u+rwx` on the way down.
+/// Best effort: errors are ignored, as with the `remove_dir_all` calls
+/// this replaces. Symlinks are unlinked, never followed.
+fn remove_tree_force(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            remove_tree_force(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(path);
+}
+
 /// Probe whether an overlay mount with upper/work under `state_dir` works,
 /// in a forked child with its own mount namespace so nothing leaks into
 /// this process's namespace. Any failure (no privilege, overlay-on-overlay,
@@ -135,7 +160,7 @@ fn overlay_mount_works(state_dir: &Path) -> bool {
     let dirs = ["lower", "upper", "work", "merged"];
     for d in dirs {
         if std::fs::create_dir_all(probe.join(d)).is_err() {
-            let _ = std::fs::remove_dir_all(&probe);
+            remove_tree_force(&probe);
             return false;
         }
     }
@@ -146,7 +171,7 @@ fn overlay_mount_works(state_dir: &Path) -> bool {
         probe.join("work").display()
     );
     let (Ok(opts), Ok(merged)) = (cstr(&opts), cstr(probe.join("merged"))) else {
-        let _ = std::fs::remove_dir_all(&probe);
+        remove_tree_force(&probe);
         return false;
     };
     // Hold the clone lock across fork+wait so the child cannot inherit a
@@ -180,11 +205,21 @@ fn overlay_mount_works(state_dir: &Path) -> bool {
         }
     }
     let mut status = 0;
+    // Retry on EINTR so an interrupted wait neither reports a spurious
+    // probe failure nor leaves the child unreaped.
     // SAFETY: syscall boundary; `pid` is our child and `status` a valid
     // out-parameter. A failed fork (pid < 0) is reported as probe failure.
-    let waited = pid > 0 && unsafe { libc::waitpid(pid, &mut status, 0) } == pid;
+    let waited = pid > 0
+        && loop {
+            if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+                break true;
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break false;
+            }
+        };
     drop(_guard);
-    let _ = std::fs::remove_dir_all(&probe);
+    remove_tree_force(&probe);
     waited && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }
 
@@ -727,6 +762,49 @@ mod tests {
             choose_rootfs_mode(false, Some(0xEF53), true),
             RootfsMode::Copy
         );
+    }
+
+    /// The overlay probe must not leak its directory: when the mount
+    /// attempt gets far enough for the kernel to create `work/work`
+    /// (mode 000) but then fails, plain `remove_dir_all` cannot traverse
+    /// it without DAC override and the probe dir stays in the state dir
+    /// forever. The state dir is created under the current directory
+    /// (the crate checkout under `cargo test`), not the temp dir: on
+    /// tmpfs the probe mount succeeds and there is nothing to leak,
+    /// while on the checkout's filesystem the mount is refused after
+    /// `work/work` exists, which is the leaking case.
+    #[test]
+    fn runtime_new_leaves_no_overlay_probe_dir() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let state_dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".fleetr-probe-test-{}-{n}", std::process::id()));
+        if std::fs::create_dir_all(&state_dir).is_err() {
+            return; // Read-only checkout: nothing this test can prove.
+        }
+        let runtime = Runtime::new(&state_dir).unwrap();
+        drop(runtime);
+        let leftovers: Vec<_> = std::fs::read_dir(&state_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".overlay-probe-"))
+            .collect();
+        // Clean up even on failure so a leaking run does not poison the
+        // checkout; chmod first because the leak is mode 000.
+        fn force_remove(path: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    force_remove(&entry.path());
+                }
+            }
+            let _ = std::fs::remove_dir_all(path);
+        }
+        force_remove(&state_dir);
+        assert!(leftovers.is_empty(), "probe dirs leaked: {leftovers:?}");
     }
 
     #[test]
