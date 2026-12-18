@@ -6,6 +6,10 @@ description = "Own OCI runtime: namespaces, cgroup v1/v2, pivot_root, overlayfs.
 publish = false
 
 [dependencies]
-libc = "0.2"
 serde_json = "1.0.157"
 sha2 = "0.10"
+
+# The syscall boundary is Linux-only; non-Linux targets get the stub
+# Runtime (src/stub.rs) and must not need libc at all (fleetr-runtime#13).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

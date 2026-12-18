@@ -1,3 +1,8 @@
+//! Linux-only integration test (runs a Linux static workload binary); on non-Linux targets the
+//! crate compiles with the stub Runtime and this file is empty
+//! (fleetr-runtime#13).
+#![cfg(target_os = "linux")]
+
 //! Packages the static test workload (testdata/workload.rs) as an OCI layout,
 //! validates the layout's structure and digests, then runs the binary taken
 //! back out of the layer: it must print, answer on its port, and exit 0 on
