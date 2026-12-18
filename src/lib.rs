@@ -93,23 +93,121 @@ pub struct Runtime {
     containers: BTreeMap<String, Container>,
 }
 
+/// `statfs` f_type of overlayfs (`OVERLAYFS_SUPER_MAGIC`).
+const OVERLAYFS_MAGIC: i64 = 0x794c_7630;
+
+/// Pick the rootfs mode from what was detected. Overlay is used only when
+/// the kernel lists it, `state_dir` is not itself on overlayfs (overlayfs
+/// refuses an upper/work dir on overlayfs, fleetr-runtime#11), and a probe
+/// overlay mount with upper/work under `state_dir` actually succeeded.
+fn choose_rootfs_mode(
+    overlay_listed: bool,
+    state_fs_type: Option<i64>,
+    probe_ok: bool,
+) -> RootfsMode {
+    if overlay_listed && state_fs_type != Some(OVERLAYFS_MAGIC) && probe_ok {
+        RootfsMode::Overlay
+    } else {
+        RootfsMode::Copy
+    }
+}
+
+/// `statfs` f_type of the filesystem holding `path`, if it can be read.
+fn fs_type(path: &Path) -> Option<i64> {
+    let cpath = cstr(path).ok()?;
+    // SAFETY: syscall boundary; `buf` is a zeroed out-parameter and `cpath`
+    // a live NUL-terminated string.
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut buf) } != 0 {
+        return None;
+    }
+    Some(buf.f_type as i64)
+}
+
+/// Probe whether an overlay mount with upper/work under `state_dir` works,
+/// in a forked child with its own mount namespace so nothing leaks into
+/// this process's namespace. Any failure (no privilege, overlay-on-overlay,
+/// restricted container) means the copy fallback should be used.
+fn overlay_mount_works(state_dir: &Path) -> bool {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = state_dir.join(format!(".overlay-probe-{}-{n}", std::process::id()));
+    let dirs = ["lower", "upper", "work", "merged"];
+    for d in dirs {
+        if std::fs::create_dir_all(probe.join(d)).is_err() {
+            let _ = std::fs::remove_dir_all(&probe);
+            return false;
+        }
+    }
+    let opts = format!(
+        "lowerdir={},upperdir={},workdir={}",
+        probe.join("lower").display(),
+        probe.join("upper").display(),
+        probe.join("work").display()
+    );
+    let (Ok(opts), Ok(merged)) = (cstr(&opts), cstr(probe.join("merged"))) else {
+        let _ = std::fs::remove_dir_all(&probe);
+        return false;
+    };
+    // Hold the clone lock across fork+wait so the child cannot inherit a
+    // writable fd of an executable copy mode is about to execve (#5).
+    let _guard = clone_lock();
+    // SAFETY: syscall boundary. The child only makes raw syscalls on data
+    // prepared here and `_exit`s, so it is safe after fork in a
+    // multi-threaded process.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // SAFETY: syscall boundary for all calls below; every pointer comes
+        // from a CString prepared before the fork.
+        unsafe {
+            let empty = c"".as_ptr();
+            let ok = libc::unshare(libc::CLONE_NEWNS) == 0
+                && libc::mount(
+                    empty,
+                    c"/".as_ptr(),
+                    empty,
+                    libc::MS_REC | libc::MS_PRIVATE,
+                    std::ptr::null(),
+                ) == 0
+                && libc::mount(
+                    c"overlay".as_ptr(),
+                    merged.as_ptr(),
+                    c"overlay".as_ptr(),
+                    0,
+                    opts.as_ptr().cast(),
+                ) == 0;
+            libc::_exit(if ok { 0 } else { 1 })
+        }
+    }
+    let mut status = 0;
+    // SAFETY: syscall boundary; `pid` is our child and `status` a valid
+    // out-parameter. A failed fork (pid < 0) is reported as probe failure.
+    let waited = pid > 0 && unsafe { libc::waitpid(pid, &mut status, 0) } == pid;
+    drop(_guard);
+    let _ = std::fs::remove_dir_all(&probe);
+    waited && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+}
+
 impl Runtime {
     /// A runtime keeping per-container files under `state_dir`. Detects the
-    /// cgroup layout and overlayfs support of this host.
+    /// cgroup layout and whether overlayfs can actually be used with
+    /// upper/work dirs under `state_dir` (see [`choose_rootfs_mode`]);
+    /// otherwise containers get a copied rootfs.
     pub fn new(state_dir: impl Into<PathBuf>) -> io::Result<Runtime> {
         let state_dir = state_dir.into();
         std::fs::create_dir_all(&state_dir)?;
-        let overlay = std::fs::read_to_string("/proc/filesystems")?
+        let overlay_listed = std::fs::read_to_string("/proc/filesystems")?
             .lines()
             .any(|l| l.split_whitespace().last() == Some("overlay"));
+        let state_fs_type = fs_type(&state_dir);
+        // Skip the probe when the answer is already Copy.
+        let probe_ok = overlay_listed
+            && state_fs_type != Some(OVERLAYFS_MAGIC)
+            && overlay_mount_works(&state_dir);
         Ok(Runtime {
+            rootfs_mode: choose_rootfs_mode(overlay_listed, state_fs_type, probe_ok),
             state_dir,
             layout: Layout::detect(Path::new("/sys/fs/cgroup")),
-            rootfs_mode: if overlay {
-                RootfsMode::Overlay
-            } else {
-                RootfsMode::Copy
-            },
             containers: BTreeMap::new(),
         })
     }
@@ -245,7 +343,11 @@ impl Runtime {
             Err(e) => Some(e),
             // The pipe is close-on-exec: EOF without bytes means execve succeeded.
             Ok(_) if report.is_empty() => None,
-            Ok(_) => Some(decode_child_error(&report)),
+            Ok(_) => Some(decode_child_error(
+                &report,
+                &self.state_dir,
+                self.rootfs_mode,
+            )),
         };
         if let Some(e) = failure {
             kill_and_reap(pid);
@@ -418,7 +520,7 @@ const STEPS: [&str; 10] = [
     "execve",
 ];
 
-fn decode_child_error(report: &[u8]) -> io::Error {
+fn decode_child_error(report: &[u8], state_dir: &Path, mode: RootfsMode) -> io::Error {
     if report.len() < 5 {
         return io::Error::other("container setup failed without a report");
     }
@@ -432,8 +534,16 @@ fn decode_child_error(report: &[u8]) -> io::Error {
     let hint = if step == "mount /proc" && errno == libc::EPERM {
         " (hint: running in a non-init user namespace whose /proc has masked paths; \
          the kernel refuses a fresh proc mount there, run the agent with an unmasked /proc)"
+            .to_string()
+    } else if step == "mount rootfs" && mode == RootfsMode::Overlay {
+        format!(
+            " (hint: overlay mount with upper/work under state dir {} failed; \
+             if that directory is on overlayfs or another restricted filesystem, \
+             move the state dir to tmpfs or a regular volume)",
+            state_dir.display()
+        )
     } else {
-        ""
+        String::new()
     };
     io::Error::new(e.kind(), format!("container setup: {step}: {e}{hint}"))
 }
@@ -576,12 +686,65 @@ mod tests {
             let mut r = [0u8; 5];
             r[0] = step;
             r[1..].copy_from_slice(&libc::EPERM.to_ne_bytes());
-            decode_child_error(&r).to_string()
+            decode_child_error(&r, Path::new("/state"), RootfsMode::Overlay).to_string()
         };
         assert!(msg(7).contains("mount /proc"), "{}", msg(7));
         assert!(msg(8).contains("pivot_root"), "{}", msg(8));
         assert!(msg(9).contains("execve"), "{}", msg(9));
         let pos = |n: &str| STEPS.iter().position(|s| *s == n).unwrap();
         assert!(pos("mount /proc") < pos("pivot_root"));
+    }
+
+    /// fleetr-runtime#11: a state dir on overlayfs must select copy mode
+    /// even when the kernel lists overlay; a regular filesystem with a
+    /// working probe keeps overlay; a failed probe falls back to copy.
+    #[test]
+    fn rootfs_mode_falls_back_to_copy_on_overlayfs_state_dir() {
+        // Regular filesystem (e.g. ext4 magic), probe works: overlay.
+        assert_eq!(
+            choose_rootfs_mode(true, Some(0xEF53), true),
+            RootfsMode::Overlay
+        );
+        // State dir on overlayfs: copy, whatever the probe would say.
+        assert_eq!(
+            choose_rootfs_mode(true, Some(OVERLAYFS_MAGIC), true),
+            RootfsMode::Copy
+        );
+        assert_eq!(
+            choose_rootfs_mode(true, Some(OVERLAYFS_MAGIC), false),
+            RootfsMode::Copy
+        );
+        // Probe mount refused (restricted container): copy.
+        assert_eq!(
+            choose_rootfs_mode(true, Some(0xEF53), false),
+            RootfsMode::Copy
+        );
+        // Unknown fs type is decided by the probe alone.
+        assert_eq!(choose_rootfs_mode(true, None, true), RootfsMode::Overlay);
+        assert_eq!(choose_rootfs_mode(true, None, false), RootfsMode::Copy);
+        // Kernel without overlay: copy.
+        assert_eq!(
+            choose_rootfs_mode(false, Some(0xEF53), true),
+            RootfsMode::Copy
+        );
+    }
+
+    #[test]
+    fn fs_type_reads_a_real_directory() {
+        assert!(fs_type(&std::env::temp_dir()).is_some());
+        assert_eq!(fs_type(Path::new("/nonexistent-fleetr-runtime-11")), None);
+    }
+
+    /// A failed overlay mount names the state dir so operators can move it;
+    /// copy mode's bind mount failure gets no overlay hint.
+    #[test]
+    fn overlay_mount_failure_names_the_state_dir() {
+        let mut r = [0u8; 5];
+        r[0] = 5; // mount rootfs
+        r[1..].copy_from_slice(&libc::EINVAL.to_ne_bytes());
+        let e = decode_child_error(&r, Path::new("/var/lib/fleetr"), RootfsMode::Overlay);
+        assert!(e.to_string().contains("/var/lib/fleetr"), "{e}");
+        let e = decode_child_error(&r, Path::new("/var/lib/fleetr"), RootfsMode::Copy);
+        assert!(!e.to_string().contains("/var/lib/fleetr"), "{e}");
     }
 }
