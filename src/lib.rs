@@ -50,6 +50,9 @@ pub struct Spec {
     /// `args[0]` is the executable's path inside the rootfs; no PATH lookup.
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Working directory inside the rootfs (the image config's
+    /// `WorkingDir`); empty means `/`. A non-empty value must be absolute.
+    pub working_dir: PathBuf,
     pub limits: Limits,
 }
 

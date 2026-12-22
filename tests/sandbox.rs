@@ -20,8 +20,9 @@ fn main() {
     let procs = std::fs::read_dir("/proc").map(|d| d
         .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().parse::<u32>().is_ok())
         .count()).unwrap_or(0);
-    println!("pid={} host={} procs={} env={}", std::process::id(), host.trim(), procs,
-        std::env::var("GREETING").unwrap_or_default());
+    println!("pid={} host={} procs={} env={} cwd={}", std::process::id(), host.trim(), procs,
+        std::env::var("GREETING").unwrap_or_default(),
+        std::env::current_dir().unwrap().display());
     eprintln!("to-stderr");
     std::fs::write("/written", "x").unwrap();
     match arg.as_str() {
@@ -76,6 +77,7 @@ fn spec(rootfs: &Path, arg: &str) -> Spec {
         rootfs: rootfs.to_path_buf(),
         args: vec!["/w".into(), arg.into()],
         env: [("GREETING".to_string(), "hi".to_string())].into(),
+        working_dir: PathBuf::new(),
         limits: Limits::default(),
     }
 }
@@ -597,4 +599,27 @@ fn readopts_container_after_runtime_death() {
         // Still running would mean stop did not terminate it.
         panic!("adopted container pid {pid} still running after stop");
     }
+}
+
+#[test]
+fn working_dir_is_the_container_cwd_and_must_be_absolute() {
+    let Some(root) = rootfs() else { return };
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    let (mut rt, _) = runtime("workdir");
+
+    // A relative working_dir is rejected before anything starts.
+    let mut s = spec(root, "");
+    s.working_dir = PathBuf::from("app");
+    let err = rt.start(&id("workdir-rel"), &s).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    assert!(rt.list().is_empty());
+
+    // An absolute one becomes the workload's cwd inside the rootfs.
+    s.working_dir = PathBuf::from("/app");
+    let id = id("workdir");
+    rt.start(&id, &s).unwrap();
+    assert_eq!(wait_exit(&rt, &id), 0);
+    let log = std::fs::read_to_string(rt.log_path(&id).unwrap()).unwrap();
+    assert!(log.contains("cwd=/app"), "log: {log}");
+    rt.stop(&id, Duration::ZERO).unwrap();
 }
