@@ -25,6 +25,7 @@
 //! survive an agent restart instead of being orphaned (fleetr-runtime#12).
 // shortcut: no network namespace (host networking) until Phase 2 networking.
 
+pub mod cache;
 pub mod cgroup;
 pub mod oci;
 pub mod registry;

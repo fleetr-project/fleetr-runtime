@@ -15,12 +15,15 @@
 //! webpki root store for `https` (plain `http` only for loopback
 //! registries, the Docker convention for local registries).
 //!
-//! Out of scope (fleetr-runtime#23): private-registry credentials and the
-//! content-addressed cache / pull policy.
+//! Private-registry credentials and the content-addressed cache / pull
+//! policy live in [`crate::cache`] (fleetr-runtime#23); this module takes
+//! optional credentials for the token challenge and can reuse blobs the
+//! cache already holds.
 //! shortcut: blobs are held in memory while downloading and verifying;
-//! streaming to disk with an incremental hash belongs with the cache work
-//! in fleetr-runtime#23, which owns on-disk blob storage anyway.
+//! streaming to disk with an incremental hash is deferred until blob
+//! sizes make the memory copy hurt (revisit with a large-image test).
 
+use crate::cache::RegistryCredentials;
 use crate::oci;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -47,9 +50,12 @@ pub enum PullError {
     InvalidReference(String),
     /// The registry answered 404 for the manifest or a blob.
     NotFound(String),
-    /// Anonymous pull was refused (401/403, or a non-Bearer challenge).
-    /// Credentials are fleetr-runtime#23.
+    /// Pull was refused (401/403): no credentials, wrong credentials, or
+    /// a challenge this client cannot answer.
     Auth(String),
+    /// Pull policy `never` and the image is not in the local cache
+    /// (fleetr-runtime#23).
+    NotInCache(String),
     /// Transport failure, DNS/connect/TLS error, or a 5xx from the registry.
     Network(String),
     /// The registry answered something that is not a valid OCI response.
@@ -66,6 +72,7 @@ impl fmt::Display for PullError {
             PullError::InvalidReference(m) => write!(f, "invalid image reference: {m}"),
             PullError::NotFound(m) => write!(f, "not found: {m}"),
             PullError::Auth(m) => write!(f, "registry auth failed: {m}"),
+            PullError::NotInCache(m) => write!(f, "image not in cache: {m}"),
             PullError::Network(m) => write!(f, "registry network error: {m}"),
             PullError::InvalidResponse(m) => write!(f, "invalid registry response: {m}"),
             PullError::DigestMismatch { expected, actual } => {
@@ -372,6 +379,9 @@ pub struct PulledImage {
     pub manifest_digest: String,
     /// The layout directory that was written.
     pub layout_dir: PathBuf,
+    /// Every blob digest in the layout, manifest first, then config and
+    /// layers in manifest order (the cache keys its store by these).
+    pub blobs: Vec<String>,
 }
 
 /// OCI architecture name of the host.
@@ -401,10 +411,50 @@ pub fn pull_for_platform(
     os: &str,
     arch: &str,
 ) -> Result<PulledImage, PullError> {
+    pull_impl(transport, reference, layout_dir, os, arch, None, None)
+}
+
+/// [`pull`] with private-registry credentials for the token challenge.
+pub fn pull_with_credentials(
+    transport: &dyn Transport,
+    reference: &ImageReference,
+    layout_dir: &Path,
+    credentials: Option<&RegistryCredentials>,
+) -> Result<PulledImage, PullError> {
+    pull_impl(
+        transport,
+        reference,
+        layout_dir,
+        "linux",
+        host_arch(),
+        credentials,
+        None,
+    )
+}
+
+/// The pull core. `cached_blob` supplies blobs the content-addressed
+/// cache already holds (by digest): a hit is digest-verified exactly
+/// like a download and never touches the network, so re-pulling an
+/// image whose layers are cached fetches only the manifest.
+/// Supplies a cached blob's bytes by digest, when the cache holds it.
+pub(crate) type CachedBlobSource<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pull_impl(
+    transport: &dyn Transport,
+    reference: &ImageReference,
+    layout_dir: &Path,
+    os: &str,
+    arch: &str,
+    credentials: Option<&RegistryCredentials>,
+    cached_blob: Option<CachedBlobSource<'_>>,
+) -> Result<PulledImage, PullError> {
     let mut client = Client {
         transport,
         reference,
         token: None,
+        credentials,
+        basic_sent: false,
     };
     // A digest pin is verified inside fetch_manifest against the bytes
     // that digest addressed: the pin may name a multi-arch index, whose
@@ -443,7 +493,10 @@ pub fn pull_for_platform(
         if blobs.iter().any(|(d, _)| d == digest) {
             continue; // same blob referenced twice (e.g. empty layers)
         }
-        let data = client.fetch_blob(digest)?;
+        let data = match cached_blob.and_then(|get| get(digest)) {
+            Some(data) => data,
+            None => client.fetch_blob(digest)?,
+        };
         if let Some(size) = descriptor["size"].as_u64() {
             if size != data.len() as u64 {
                 return Err(PullError::InvalidResponse(format!(
@@ -465,6 +518,7 @@ pub fn pull_for_platform(
     Ok(PulledImage {
         manifest_digest,
         layout_dir: layout_dir.to_path_buf(),
+        blobs: blobs.into_iter().map(|(digest, _)| digest).collect(),
     })
 }
 
@@ -525,6 +579,10 @@ struct Client<'a> {
     transport: &'a dyn Transport,
     reference: &'a ImageReference,
     token: Option<String>,
+    credentials: Option<&'a RegistryCredentials>,
+    /// A direct `Basic` challenge was already answered; a second 401 is
+    /// wrong credentials, not another retry.
+    basic_sent: bool,
 }
 
 impl Client<'_> {
@@ -541,6 +599,13 @@ impl Client<'_> {
             if send_token {
                 if let Some(token) = &self.token {
                     headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+                } else if self.basic_sent {
+                    if let Some(credentials) = self.credentials {
+                        headers.push((
+                            "Authorization".to_owned(),
+                            credentials.basic_authorization(),
+                        ));
+                    }
                 }
             }
             let response = self.transport.get(&url, &headers)?;
@@ -564,17 +629,38 @@ impl Client<'_> {
                     }
                     url = next;
                 }
-                401 if self.token.is_none() => {
+                401 if self.token.is_none()
+                    && response
+                        .header("WWW-Authenticate")
+                        .is_some_and(|c| c.trim_start().starts_with("Bearer")) =>
+                {
                     let challenge = response.header("WWW-Authenticate").unwrap_or("");
                     self.token = Some(self.fetch_token(challenge, what)?);
                     // Retry the same URL with the token; loop continues.
                 }
+                401 if !self.basic_sent && self.credentials.is_some() => {
+                    // A registry that wants HTTP Basic directly (no token
+                    // endpoint). Only over https or loopback http: the
+                    // password must never cross the network in plaintext.
+                    if !url_allows_credentials(&url) {
+                        return Err(PullError::Auth(format!(
+                            "{what}: refusing to send registry credentials \
+                             over plaintext {url}"
+                        )));
+                    }
+                    self.basic_sent = true;
+                    // Retry the same URL with Basic credentials.
+                }
                 401 | 403 => {
+                    let hint = if self.credentials.is_some() {
+                        "with the configured credentials"
+                    } else {
+                        "for anonymous pull (no credentials configured)"
+                    };
                     return Err(PullError::Auth(format!(
-                        "{what}: registry answered {} for anonymous pull \
-                         (credentials are fleetr-runtime#23)",
+                        "{what}: registry answered {} {hint}",
                         response.status
-                    )))
+                    )));
                 }
                 404 => {
                     return Err(PullError::NotFound(format!(
@@ -601,7 +687,8 @@ impl Client<'_> {
     }
 
     /// Answers a `WWW-Authenticate: Bearer realm=...,service=...,scope=...`
-    /// challenge with an anonymous token request.
+    /// challenge with a token request, carrying HTTP Basic credentials
+    /// when configured (private registries issue tokens only then).
     fn fetch_token(&mut self, challenge: &str, what: &str) -> Result<String, PullError> {
         let params = parse_bearer_challenge(challenge).ok_or_else(|| {
             PullError::Auth(format!(
@@ -623,14 +710,32 @@ impl Client<'_> {
             url.push_str(&format!("service={}&", percent_encode(service)));
         }
         url.push_str(&format!("scope={}", percent_encode(&scope)));
-        let response = self.transport.get(&url, &[])?;
+        let mut headers = Vec::new();
+        if let Some(credentials) = self.credentials {
+            if !url_allows_credentials(&url) {
+                return Err(PullError::Auth(format!(
+                    "{what}: refusing to send registry credentials to \
+                     plaintext token endpoint {url}"
+                )));
+            }
+            headers.push((
+                "Authorization".to_owned(),
+                credentials.basic_authorization(),
+            ));
+        }
+        let response = self.transport.get(&url, &headers)?;
         match response.status {
             200..=299 => {}
             401 | 403 => {
+                let hint = if self.credentials.is_some() {
+                    "the configured credentials"
+                } else {
+                    "anonymous token"
+                };
                 return Err(PullError::Auth(format!(
-                    "{what}: token endpoint refused anonymous token (status {})",
+                    "{what}: token endpoint refused {hint} (status {})",
                     response.status
-                )))
+                )));
             }
             404 => return Err(PullError::NotFound(format!("{what}: token endpoint"))),
             status => {
@@ -841,6 +946,24 @@ fn url_origin(url: &str) -> String {
         scheme.to_ascii_lowercase(),
         url_host(url).to_ascii_lowercase()
     )
+}
+
+/// Whether credentials may be sent to `url`: https anywhere, http only
+/// to a loopback host (the local-registry convention). A server-chosen
+/// realm or redirect must not downgrade the password to plaintext.
+fn url_allows_credentials(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let host = url_host(url);
+    let host = host.rsplit_once(':').map_or(host, |(h, _)| {
+        if h.ends_with(']') || !h.contains(':') {
+            h
+        } else {
+            host
+        }
+    });
+    url.starts_with("http://") && matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
 /// Host part of an absolute URL, for the redirect token-drop rule.
