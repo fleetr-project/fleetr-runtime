@@ -405,17 +405,13 @@ pub fn pull_for_platform(
         reference,
         token: None,
     };
+    // A digest pin is verified inside fetch_manifest against the bytes
+    // that digest addressed: the pin may name a multi-arch index, whose
+    // digest differs from the platform manifest selected inside it, so
+    // comparing the pin to the final manifest digest would reject every
+    // index-pinned pull.
     let (manifest_bytes, manifest_digest) =
         client.fetch_manifest(reference.manifest_reference(), os, arch, 0)?;
-    // A digest-pinned reference must resolve to exactly that manifest.
-    if let Some(pinned) = &reference.digest {
-        if *pinned != manifest_digest {
-            return Err(PullError::DigestMismatch {
-                expected: pinned.clone(),
-                actual: manifest_digest,
-            });
-        }
-    }
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).map_err(|e| {
         PullError::InvalidResponse(format!("manifest {manifest_digest} is not valid JSON: {e}"))
     })?;
@@ -641,7 +637,7 @@ impl Client<'_> {
         let body: serde_json::Value = serde_json::from_slice(&response.body).map_err(|e| {
             PullError::InvalidResponse(format!("token response is not valid JSON: {e}"))
         })?;
-        body["token"]
+        let token = body["token"]
             .as_str()
             .or_else(|| body["access_token"].as_str())
             .map(str::to_owned)
@@ -649,7 +645,16 @@ impl Client<'_> {
                 PullError::InvalidResponse(
                     "token response has neither \"token\" nor \"access_token\"".to_owned(),
                 )
-            })
+            })?;
+        // The token is interpolated into an Authorization header; a token
+        // carrying whitespace or control characters (CR/LF above all)
+        // would split the request, so refuse it at the source.
+        if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(PullError::InvalidResponse(
+                "token endpoint returned a token with whitespace or control characters".to_owned(),
+            ));
+        }
+        Ok(token)
     }
 
     /// Fetches a manifest by tag or digest, resolving a multi-arch index
@@ -675,6 +680,19 @@ impl Client<'_> {
         );
         let response = self.get(&url, Some(ACCEPT_MANIFEST), "manifest")?;
         let body = response.body;
+        // When addressed by digest, the bytes must be that digest, whether
+        // they turn out to be a manifest or a multi-arch index: verify
+        // before platform selection trusts the index contents. (The
+        // Docker-Content-Digest header is advisory; the hash is the proof.)
+        if reference.starts_with("sha256:") {
+            let actual = oci::digest(&body);
+            if actual != reference {
+                return Err(PullError::DigestMismatch {
+                    expected: reference.to_owned(),
+                    actual,
+                });
+            }
+        }
         let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             PullError::InvalidResponse(format!("manifest response is not valid JSON: {e}"))
         })?;
@@ -702,14 +720,6 @@ impl Client<'_> {
             )));
         }
         let actual = oci::digest(&body);
-        // When addressed by digest, the bytes must be that digest. (The
-        // Docker-Content-Digest header is advisory; the hash is the proof.)
-        if reference.starts_with("sha256:") && actual != reference {
-            return Err(PullError::DigestMismatch {
-                expected: reference.to_owned(),
-                actual,
-            });
-        }
         Ok((body, actual))
     }
 
@@ -817,6 +827,18 @@ fn url_host(url: &str) -> &str {
 /// Resolves a redirect `Location` against the current URL (absolute,
 /// scheme-relative, root-relative and path-relative forms).
 fn resolve_redirect(current: &str, location: &str) -> Result<String, PullError> {
+    // Location is server-controlled and becomes the next request target:
+    // whitespace/control characters (CR/LF, a space splitting the request
+    // line) must never reach the transport. Signed URLs are
+    // percent-encoded, so this rejects nothing legitimate.
+    if location
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(PullError::InvalidResponse(format!(
+            "redirect Location {location:?} contains whitespace or control characters"
+        )));
+    }
     if location.starts_with("http://") || location.starts_with("https://") {
         return Ok(location.to_owned());
     }
@@ -843,6 +865,7 @@ pub struct HttpTransport;
 impl Transport for HttpTransport {
     fn get(&self, url: &str, headers: &[(String, String)]) -> Result<Response, PullError> {
         let parsed = ParsedUrl::parse(url)?;
+        validate_request(&parsed, headers)?;
         let mut stream = parsed.connect()?;
         let mut request = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: fleetr-runtime\r\n\
@@ -858,6 +881,65 @@ impl Transport for HttpTransport {
             .map_err(|e| PullError::Network(format!("sending request to {url}: {e}")))?;
         read_response(&mut BufReader::new(stream), url)
     }
+}
+
+/// Rejects anything that would split the HTTP request when interpolated
+/// verbatim: whitespace/control characters in the request target or Host
+/// header, a header name that is not an RFC 9110 token, and CR/LF or other
+/// control characters (tab excepted) in a header value. Header values and
+/// redirect targets are server-controlled (token endpoint JSON, `Location`
+/// headers), so this runs before connecting, on every request.
+fn validate_request(parsed: &ParsedUrl, headers: &[(String, String)]) -> Result<(), PullError> {
+    let bad_target = |what: &str, value: &str| {
+        value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+            .then(|| {
+                PullError::InvalidResponse(format!(
+                    "request {what} {value:?} contains whitespace or control characters"
+                ))
+            })
+    };
+    if let Some(err) = bad_target("target", &parsed.path_and_query) {
+        return Err(err);
+    }
+    if let Some(err) = bad_target("Host header", &parsed.host_header) {
+        return Err(err);
+    }
+    for (name, value) in headers {
+        let is_token = !name.is_empty()
+            && name.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            });
+        if !is_token {
+            return Err(PullError::InvalidResponse(format!(
+                "request header name {name:?} is not a valid token"
+            )));
+        }
+        if value.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(PullError::InvalidResponse(format!(
+                "request header {name} value contains control characters"
+            )));
+        }
+    }
+    Ok(())
 }
 
 struct ParsedUrl {
@@ -1663,6 +1745,149 @@ mod tests {
             "{err:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A two-arch index over `parts` (amd64) and a dummy arm64 manifest.
+    fn multi_arch_index(parts: &[(String, Vec<u8>); 3]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": oci::INDEX_MEDIA_TYPE,
+            "manifests": [
+                { "mediaType": oci::MANIFEST_MEDIA_TYPE,
+                  "digest": format!("sha256:{}", "d".repeat(64)), "size": 10,
+                  "platform": { "architecture": "arm64", "os": "linux" } },
+                { "mediaType": oci::MANIFEST_MEDIA_TYPE,
+                  "digest": parts[0].0, "size": parts[0].1.len(),
+                  "platform": { "architecture": "amd64", "os": "linux" } },
+            ],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn pull_pinned_by_index_digest_selects_host_manifest() {
+        // The digest users pin for a multi-arch image is the index digest,
+        // which differs from the selected manifest digest.
+        let fixture = Fixture::new();
+        let parts = image_parts();
+        let index = multi_arch_index(&parts);
+        let index_digest = oci::digest(&index);
+        fixture.route(&format!("{BASE}/manifests/{index_digest}"), ok(index));
+        fixture.route(
+            &format!("{BASE}/manifests/{}", parts[0].0),
+            ok(parts[0].1.clone()),
+        );
+        fixture.route(
+            &format!("{BASE}/blobs/{}", parts[1].0),
+            ok(parts[1].1.clone()),
+        );
+        fixture.route(
+            &format!("{BASE}/blobs/{}", parts[2].0),
+            ok(parts[2].1.clone()),
+        );
+        let dir = temp_dir("index-pinned");
+        let reference =
+            ImageReference::parse(&format!("ghcr.io/owner/app@{index_digest}")).unwrap();
+        let pulled = pull_for_platform(&fixture, &reference, &dir, "linux", "amd64").unwrap();
+        assert_eq!(pulled.manifest_digest, parts[0].0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pull_rejects_index_bytes_not_matching_pinned_digest() {
+        let fixture = Fixture::new();
+        let parts = image_parts();
+        let index = multi_arch_index(&parts);
+        let pinned = format!("sha256:{}", "b".repeat(64));
+        // Registry serves an index whose bytes are not the pinned digest;
+        // platform selection must not trust it.
+        fixture.route(&format!("{BASE}/manifests/{pinned}"), ok(index.clone()));
+        let dir = temp_dir("index-pinned-mismatch");
+        let reference = ImageReference::parse(&format!("ghcr.io/owner/app@{pinned}")).unwrap();
+        let err = pull_for_platform(&fixture, &reference, &dir, "linux", "amd64").unwrap_err();
+        assert!(
+            matches!(&err, PullError::DigestMismatch { expected, actual }
+                if *expected == pinned && *actual == oci::digest(&index)),
+            "{err:?}"
+        );
+        assert!(!fixture.requested().iter().any(|u| u.contains(&parts[0].0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pull_rejects_crlf_in_token_and_redirect_location() {
+        let reference = ImageReference::parse("ghcr.io/owner/app").unwrap();
+        let dir = temp_dir("crlf");
+
+        // Token endpoint returns a token that would split the
+        // Authorization header.
+        let fixture = Fixture::new();
+        fixture.route(
+            &format!("{BASE}/manifests/latest"),
+            status(
+                401,
+                vec![(
+                    "WWW-Authenticate".to_owned(),
+                    "Bearer realm=\"https://ghcr.io/token\"".to_owned(),
+                )],
+            ),
+        );
+        fixture.route(
+            "https://ghcr.io/token?scope=repository%3Aowner%2Fapp%3Apull",
+            ok(br#"{"token":"x\r\nInjected: 1"}"#.to_vec()),
+        );
+        let err = pull_for_platform(&fixture, &reference, &dir, "linux", "amd64").unwrap_err();
+        assert!(matches!(err, PullError::InvalidResponse(_)), "{err:?}");
+
+        // Blob redirect Location carrying CRLF / a space.
+        for location in [
+            "https://storage.example.com/blob\r\nInjected: 1",
+            "https://storage.example.com/blob x",
+        ] {
+            let fixture = Fixture::new();
+            let parts = image_parts();
+            fixture.route(&format!("{BASE}/manifests/latest"), ok(parts[0].1.clone()));
+            fixture.route(
+                &format!("{BASE}/blobs/{}", parts[1].0),
+                status(307, vec![("Location".to_owned(), location.to_owned())]),
+            );
+            let err = pull_for_platform(&fixture, &reference, &dir, "linux", "amd64").unwrap_err();
+            assert!(
+                matches!(err, PullError::InvalidResponse(_)),
+                "{location:?}: {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_transport_rejects_request_splitting_before_connecting() {
+        let transport = HttpTransport;
+        // Port 9 (discard) on loopback: if validation regressed, these
+        // would fail as Network (connection refused), not InvalidResponse.
+        let cases: Vec<(String, Vec<(String, String)>)> = vec![
+            ("http://127.0.0.1:9/a b".to_owned(), vec![]),
+            ("http://127.0.0.1:9/a\r\nInjected: 1".to_owned(), vec![]),
+            (
+                "http://127.0.0.1:9/ok".to_owned(),
+                vec![(
+                    "Authorization".to_owned(),
+                    "Bearer x\r\nInjected: 1".to_owned(),
+                )],
+            ),
+            (
+                "http://127.0.0.1:9/ok".to_owned(),
+                vec![("X-Bad\r\nInjected".to_owned(), "1".to_owned())],
+            ),
+            ("http://exa mple.com/ok".to_owned(), vec![]),
+        ];
+        for (url, headers) in cases {
+            let err = transport.get(&url, &headers).unwrap_err();
+            assert!(
+                matches!(err, PullError::InvalidResponse(_)),
+                "{url:?} {headers:?}: {err:?}"
+            );
+        }
     }
 
     // ---- Real HTTP transport against a local fixture server ----
