@@ -98,6 +98,7 @@ fn encode_record(record: &Record) -> Vec<u8> {
         "spec": {
             "rootfs": rootfs,
             "args": record.spec.args,
+            "working_dir": record.spec.working_dir.to_string_lossy(),
             "env": record.spec.env,
             "limits": {
                 "cpu_millis": record.spec.limits.cpu_millis,
@@ -162,6 +163,12 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
             v => v.as_u64().ok_or_else(|| bad("spec.limits")),
         }
     };
+    // Records written before working_dir existed have no field: `/`.
+    let working_dir = match &spec["working_dir"] {
+        serde_json::Value::Null => PathBuf::new(),
+        serde_json::Value::String(s) => PathBuf::from(s),
+        _ => return Err(bad("spec.working_dir")),
+    };
     Ok(Record {
         pid,
         start_time,
@@ -169,6 +176,7 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
             rootfs,
             args,
             env,
+            working_dir,
             limits: Limits {
                 cpu_millis: limit("cpu_millis")?,
                 memory_bytes: limit("memory_bytes")?,
@@ -459,6 +467,15 @@ impl Runtime {
         if spec.args.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty args"));
         }
+        if !spec.working_dir.as_os_str().is_empty() && !spec.working_dir.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "working_dir {:?} must be absolute (or empty for /)",
+                    spec.working_dir
+                ),
+            ));
+        }
         // The proc mount target is resolved on the host side before pivot_root,
         // so a symlinked /proc in the image would escape the container root.
         if std::fs::symlink_metadata(spec.rootfs.join("proc"))
@@ -533,6 +550,11 @@ impl Runtime {
             merged: cstr(merged.as_os_str())?,
             put_old: cstr(merged.join(".fleetr-old").as_os_str())?,
             proc_dir: cstr(merged.join("proc").as_os_str())?,
+            working_dir: cstr(if spec.working_dir.as_os_str().is_empty() {
+                Path::new("/")
+            } else {
+                &spec.working_dir
+            })?,
             exe: cstr(&spec.args[0])?,
             argv: spec.args.iter().map(cstr).collect::<io::Result<_>>()?,
             envp: spec
@@ -831,7 +853,7 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Child setup steps, reported back on failure.
-const STEPS: [&str; 10] = [
+const STEPS: [&str; 11] = [
     "wait for cgroup join",
     "stdio",
     "unshare cgroup ns",
@@ -842,6 +864,7 @@ const STEPS: [&str; 10] = [
     "mount /proc",
     "pivot_root",
     "execve",
+    "chdir working dir",
 ];
 
 fn decode_child_error(report: &[u8], state_dir: &Path, mode: RootfsMode) -> io::Error {
@@ -885,6 +908,7 @@ struct ChildArgs {
     merged: CString,
     put_old: CString,
     proc_dir: CString,
+    working_dir: CString,
     exe: CString,
     argv: Vec<CString>,
     envp: Vec<CString>,
@@ -992,6 +1016,10 @@ extern "C" fn child_main(data: *mut libc::c_void) -> libc::c_int {
             || libc::rmdir(c"/.fleetr-old".as_ptr()) != 0
         {
             return fail(8);
+        }
+        // The image config's WorkingDir, resolved inside the new root.
+        if libc::chdir(a.working_dir.as_ptr()) != 0 {
+            return fail(10);
         }
         libc::execve(a.exe.as_ptr(), argv.as_ptr(), envp.as_ptr());
         fail(9)
@@ -1125,6 +1153,7 @@ mod tests {
                 rootfs: PathBuf::from("/images/app"),
                 args: vec!["/w".into(), "sleep".into()],
                 env: [("GREETING".to_string(), "hi".to_string())].into(),
+                working_dir: PathBuf::from("/app"),
                 limits: Limits {
                     cpu_millis: 500,
                     memory_bytes: 64 << 20,
@@ -1141,6 +1170,12 @@ mod tests {
         assert_eq!(decoded.pid, 4321);
         assert_eq!(decoded.start_time, 98765);
         assert_eq!(decoded.spec, record.spec);
+        // A record written before working_dir existed decodes as `/` (empty).
+        let old = decode_record(
+            br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.spec.working_dir, PathBuf::new());
         for corrupt in [
             &b"not json"[..],
             br#"{"pid":0,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{}}}"#,
