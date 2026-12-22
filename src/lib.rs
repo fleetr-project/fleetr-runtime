@@ -15,7 +15,8 @@
 //!
 //! This crate is the syscall boundary, so it does I/O; the decision logic that
 //! can be pure (cgroup layout and limit plan) lives in [`cgroup`]. The OCI
-//! layout code in [`oci`] is portable and compiled on every platform.
+//! layout code in [`oci`] and the registry pull in [`registry`] are
+//! portable and compiled on every platform.
 //!
 //! Each container gets a persisted record (`<state_dir>/<id>/record.json`:
 //! pid, the process start-time identity from `/proc/<pid>/stat`, and its
@@ -26,6 +27,7 @@
 
 pub mod cgroup;
 pub mod oci;
+pub mod registry;
 
 pub use cgroup::{Layout, Limits};
 
