@@ -340,8 +340,9 @@ fn validate_repository(repository: &str) -> Result<(), PullError> {
 
 /// One HTTP response as the pull logic sees it. Redirects are *not*
 /// followed by the transport; [`pull`] follows them so it can drop the
-/// Authorization header when a blob redirect crosses to another host
-/// (registries redirect blobs to signed storage URLs).
+/// Authorization header when a blob redirect leaves the registry origin
+/// (registries redirect blobs to signed storage URLs, and an https ->
+/// http downgrade must not carry the token in plaintext).
 #[derive(Debug, Clone)]
 pub struct Response {
     pub status: u16,
@@ -553,8 +554,12 @@ impl Client<'_> {
                         ))
                     })?;
                     let next = resolve_redirect(&url, location)?;
-                    // Never leak the registry token to a storage backend.
-                    if url_host(&next) != url_host(&url) {
+                    // Never leak the registry token to a storage backend,
+                    // and never downgrade it to plaintext: keep sending
+                    // it only while the redirect stays on the same
+                    // origin (scheme and host). A same-host https -> http
+                    // redirect drops it just like a cross-host one.
+                    if url_origin(&next) != url_origin(&url) {
                         send_token = false;
                     }
                     url = next;
@@ -706,6 +711,17 @@ impl Client<'_> {
             let digest = descriptor["digest"].as_str().ok_or_else(|| {
                 PullError::InvalidResponse("index descriptor has no digest".to_owned())
             })?;
+            // The descriptor digest is server-controlled. Only a real
+            // sha256 digest binds the recursive fetch to these index
+            // bytes; a tag-like value ("latest") would fetch whatever
+            // that tag currently names and silently break a pinned
+            // index. Reject anything else before recursing, as config
+            // and layer descriptors already are.
+            validate_digest(digest).map_err(|_| {
+                PullError::InvalidResponse(format!(
+                    "index descriptor digest {digest:?} is not sha256:<hex>"
+                ))
+            })?;
             return self.fetch_manifest(digest, os, arch, depth + 1);
         }
         let is_manifest = parsed.get("layers").is_some()
@@ -813,6 +829,18 @@ fn percent_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// Origin (scheme and host, lowercased) of an absolute URL, for the
+/// redirect token-drop rule: the token survives only a same-origin
+/// redirect, so an https -> http downgrade drops it even on one host.
+fn url_origin(url: &str) -> String {
+    let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
+    format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        url_host(url).to_ascii_lowercase()
+    )
 }
 
 /// Host part of an absolute URL, for the redirect token-drop rule.
@@ -1648,6 +1676,53 @@ mod tests {
     }
 
     #[test]
+    fn pull_drops_token_on_same_host_https_to_http_redirect() {
+        // Same host is not enough: an https -> http redirect would send
+        // the bearer token in plaintext, so it is dropped. A same-origin
+        // (https -> https, same host) redirect keeps it.
+        for (location, expect_token) in [
+            ("http://ghcr.io/blob?sig=abc", None),
+            ("https://ghcr.io/blob?sig=abc", Some("Bearer anon-token")),
+        ] {
+            let fixture = Fixture::new();
+            let parts = image_parts();
+            fixture.route(
+                &format!("{BASE}/manifests/latest"),
+                status(
+                    401,
+                    vec![(
+                        "WWW-Authenticate".to_owned(),
+                        "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\"".to_owned(),
+                    )],
+                ),
+            );
+            fixture.route(
+                "https://ghcr.io/token?service=ghcr.io&scope=repository%3Aowner%2Fapp%3Apull",
+                ok(br#"{"token":"anon-token"}"#.to_vec()),
+            );
+            fixture.route(&format!("{BASE}/manifests/latest"), ok(parts[0].1.clone()));
+            fixture.route(
+                &format!("{BASE}/blobs/{}", parts[1].0),
+                ok(parts[1].1.clone()),
+            );
+            fixture.route(
+                &format!("{BASE}/blobs/{}", parts[2].0),
+                status(307, vec![("Location".to_owned(), location.to_owned())]),
+            );
+            fixture.route(location, ok(parts[2].1.clone()));
+            let dir = temp_dir("redirect-downgrade");
+            let reference = ImageReference::parse("ghcr.io/owner/app").unwrap();
+            pull_for_platform(&fixture, &reference, &dir, "linux", "amd64").unwrap();
+            assert_eq!(
+                fixture.header_sent(location, "Authorization").as_deref(),
+                expect_token,
+                "redirect to {location}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn pull_distinguishes_not_found_auth_and_network() {
         let reference = ImageReference::parse("ghcr.io/owner/app").unwrap();
         let dir = temp_dir("errors");
@@ -1811,6 +1886,45 @@ mod tests {
             "{err:?}"
         );
         assert!(!fixture.requested().iter().any(|u| u.contains(&parts[0].0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pull_rejects_non_digest_index_descriptor() {
+        // A pinned index whose selected descriptor digest is tag-like
+        // must not recurse into fetching that tag: the pin would no
+        // longer bind the pulled manifest. The registry would happily
+        // serve a manifest under "latest"; it must never be asked.
+        let dir = temp_dir("index-bad-descriptor");
+        for bad_digest in ["latest", "sha256:not-hex", "../latest"] {
+            let fixture = Fixture::new();
+            let parts = image_parts();
+            let index = serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": oci::INDEX_MEDIA_TYPE,
+                "manifests": [{
+                    "mediaType": oci::MANIFEST_MEDIA_TYPE,
+                    "digest": bad_digest, "size": parts[0].1.len(),
+                    "platform": { "architecture": "amd64", "os": "linux" },
+                }],
+            }))
+            .unwrap();
+            let index_digest = oci::digest(&index);
+            fixture.route(&format!("{BASE}/manifests/{index_digest}"), ok(index));
+            fixture.route(&format!("{BASE}/manifests/latest"), ok(parts[0].1.clone()));
+            let reference =
+                ImageReference::parse(&format!("ghcr.io/owner/app@{index_digest}")).unwrap();
+            let err = pull_for_platform(&fixture, &reference, &dir, "linux", "amd64").unwrap_err();
+            assert!(
+                matches!(&err, PullError::InvalidResponse(m) if m.contains(bad_digest)),
+                "{bad_digest:?}: {err:?}"
+            );
+            assert_eq!(
+                fixture.requested(),
+                vec![format!("{BASE}/manifests/{index_digest}")],
+                "{bad_digest:?}: descriptor must be rejected before recursing"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
