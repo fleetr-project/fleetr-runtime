@@ -138,6 +138,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
+pub const INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+const DOCKER_MANIFEST_LIST_MEDIA_TYPE: &str =
+    "application/vnd.docker.distribution.manifest.list.v2+json";
+const DOCKER_MANIFEST_MEDIA_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
 pub const LAYER_GZIP_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 const DOCKER_LAYER_MEDIA_TYPE: &str = "application/vnd.docker.image.rootfs.diff.tar";
 const DOCKER_LAYER_GZIP_MEDIA_TYPE: &str = "application/vnd.docker.image.rootfs.diff.tar.gzip";
@@ -211,13 +215,13 @@ fn string_list(value: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Picks the manifest descriptor for the host arch from `index.json`.
+/// Picks the descriptor for the host arch from an image index.
 /// Descriptors without a platform (as [`write_layout`] writes) match any
 /// host; an exact arch+linux platform wins over a platform-less one.
-fn select_manifest(index: &serde_json::Value) -> io::Result<serde_json::Value> {
+fn select_manifest(index: &serde_json::Value, what: &str) -> io::Result<serde_json::Value> {
     let manifests = index["manifests"]
         .as_array()
-        .ok_or_else(|| invalid("index.json has no manifests array".into()))?;
+        .ok_or_else(|| invalid(format!("{what} has no manifests array")))?;
     let host = arch();
     let mut platformless = None;
     let mut available = Vec::new();
@@ -236,10 +240,49 @@ fn select_manifest(index: &serde_json::Value) -> io::Result<serde_json::Value> {
     }
     platformless.ok_or_else(|| {
         invalid(format!(
-            "no manifest for linux/{host} in index.json (available: {})",
+            "no manifest for linux/{host} in {what} (available: {})",
             available.join(", ")
         ))
     })
+}
+
+/// Resolves the top-level index to a manifest, following nested image
+/// indexes (an index descriptor inside an index is valid OCI and is what
+/// multi-arch layout copies produce). Every level is digest-verified via
+/// [`read_blob`] and selected by host arch; nesting is depth-bounded so
+/// a cyclic or absurdly deep index errors instead of looping.
+fn resolve_manifest(layout: &Path, index: &serde_json::Value) -> io::Result<serde_json::Value> {
+    const MAX_INDEX_DEPTH: usize = 8;
+    let mut descriptor = select_manifest(index, "index.json")?;
+    for depth in 0..=MAX_INDEX_DEPTH {
+        match descriptor["mediaType"].as_str() {
+            // A missing mediaType is treated as a manifest (older
+            // layouts omit it); anything else unknown is named, not
+            // silently parsed as a manifest.
+            None | Some(MANIFEST_MEDIA_TYPE) | Some(DOCKER_MANIFEST_MEDIA_TYPE) => {
+                return parse_json(&read_blob(layout, &descriptor, "manifest")?, "manifest");
+            }
+            Some(INDEX_MEDIA_TYPE) | Some(DOCKER_MANIFEST_LIST_MEDIA_TYPE) => {
+                if depth == MAX_INDEX_DEPTH {
+                    return Err(invalid(format!(
+                        "image index nested deeper than {MAX_INDEX_DEPTH} levels"
+                    )));
+                }
+                let nested = parse_json(
+                    &read_blob(layout, &descriptor, "nested index")?,
+                    "nested index",
+                )?;
+                descriptor = select_manifest(&nested, "nested index")?;
+            }
+            Some(other) => {
+                return Err(invalid(format!(
+                    "unsupported descriptor media type {other:?} in image index \
+                     (want a manifest or a nested index)"
+                )));
+            }
+        }
+    }
+    unreachable!("the depth bound returns inside the loop")
 }
 
 /// Splits a tar entry path into components, rejecting anything that could
@@ -441,9 +484,43 @@ impl Unpacker {
             let mode = header.mode().unwrap_or(0o644) & 0o7777 & !0o6000;
             let kind = header.entry_type();
             if kind.is_dir() {
-                let dir = create_parents(&self.root, &components)?;
+                // Only the parents go through create_parents: replacing
+                // the final component is not writing through it, so a
+                // dir entry may replace a symlink (or a regular file)
+                // a lower layer left there — type changes between
+                // layers are normal image evolution. The symlink is
+                // removed, never followed. An existing real directory
+                // merges, as before.
+                let parent_dir = create_parents(&self.root, parent)?;
+                let dir = parent_dir.join(name);
+                match std::fs::symlink_metadata(&dir) {
+                    Ok(m) if m.is_dir() => {
+                        let existing = m.permissions().mode();
+                        if existing & 0o700 != 0o700 {
+                            std::fs::set_permissions(
+                                &dir,
+                                std::fs::Permissions::from_mode(existing | 0o700),
+                            )?;
+                        }
+                    }
+                    Ok(_) => {
+                        self.forget_dir_modes(&dir);
+                        remove_tree(&dir)?;
+                        std::fs::create_dir(&dir)?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&dir)?;
+                    }
+                    Err(e) => return Err(e),
+                }
                 self.dir_modes.insert(dir, mode);
-            } else if kind.is_file() || kind == tar::EntryType::Continuous {
+            } else if kind.is_file()
+                || kind == tar::EntryType::Continuous
+                || kind == tar::EntryType::GNUSparse
+            {
+                // The tar reader expands GNU sparse entries on read, so
+                // io::copy below lands the full logical content
+                // (holes as zeros).
                 let dir = create_parents(&self.root, parent)?;
                 let path = dir.join(name);
                 self.forget_dir_modes(&path);
@@ -503,9 +580,23 @@ impl Unpacker {
                 tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo
             ) {
                 self.skipped_special_files += 1;
+            } else if kind == tar::EntryType::XGlobalHeader {
+                // Pax global header: archive metadata, no filesystem
+                // object. (Local pax and GNU long-name records are
+                // consumed by the tar reader and never yielded.)
+            } else {
+                // Anything else may carry a filesystem object this
+                // unpacker does not understand. Dropping it silently
+                // would hand the caller an incomplete rootfs that
+                // looks like a successful unpack, so fail loudly.
+                return Err(invalid(format!(
+                    "unsupported tar entry type {:?} ({:#04x}) for {:?}; \
+                     refusing to drop it silently",
+                    kind,
+                    kind.as_byte(),
+                    String::from_utf8_lossy(&raw_path)
+                )));
             }
-            // Other entry types (pax/global headers are consumed by the
-            // tar reader) carry no filesystem object; ignore them.
         }
         Ok(())
     }
@@ -524,11 +615,7 @@ impl Unpacker {
 /// and are never followed during extraction.
 pub fn unpack_layout(layout_dir: &Path, rootfs_dir: &Path) -> io::Result<UnpackedImage> {
     let index = parse_json(&std::fs::read(layout_dir.join("index.json"))?, "index.json")?;
-    let manifest_desc = select_manifest(&index)?;
-    let manifest = parse_json(
-        &read_blob(layout_dir, &manifest_desc, "manifest")?,
-        "manifest",
-    )?;
+    let manifest = resolve_manifest(layout_dir, &index)?;
     let config = parse_json(
         &read_blob(layout_dir, &manifest["config"], "config")?,
         "config",
@@ -1117,6 +1204,220 @@ mod reader_tests {
         let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(!outside.join("evil").exists(), "wrote outside the rootfs");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A GNU old-format sparse entry: typeflag `S`, GNU magic, sparse
+    /// extent table at offset 386 (4 x {offset, numbytes} octal),
+    /// `realsize` at 483. Stored data is the extents concatenated, each
+    /// extent 512-aligned in the archive as GNU tar writes it.
+    fn sparse_tar(name: &str, extents: &[(u64, &[u8])], realsize: u64) -> Vec<u8> {
+        let stored: usize = extents.iter().map(|(_, d)| d.len()).sum();
+        let mut h = [0u8; 512];
+        let mut put = |off: usize, s: &[u8]| h[off..off + s.len()].copy_from_slice(s);
+        put(0, name.as_bytes());
+        put(100, b"0000644\0");
+        put(108, b"0000000\0");
+        put(116, b"0000000\0");
+        put(124, format!("{stored:011o}\0").as_bytes());
+        put(136, b"00000000000\0");
+        put(148, b"        ");
+        put(156, b"S");
+        put(257, b"ustar ");
+        put(263, b" \0");
+        for (i, (off, data)) in extents.iter().enumerate() {
+            put(386 + i * 24, format!("{off:011o}\0").as_bytes());
+            put(398 + i * 24, format!("{:011o}\0", data.len()).as_bytes());
+        }
+        put(483, format!("{realsize:011o}\0").as_bytes());
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut out = h.to_vec();
+        for (_, data) in extents {
+            out.extend_from_slice(data);
+        }
+        out.resize(out.len().next_multiple_of(512) + 1024, 0);
+        out
+    }
+
+    #[test]
+    fn gnu_sparse_file_unpacks_with_full_logical_content() {
+        // A sparse entry must not vanish silently: the file lands with
+        // holes expanded to zeros.
+        let base = temp("sparse");
+        let head = [b'A'; 512];
+        let layer = gz(&sparse_tar(
+            "big",
+            &[(0, &head), (8192, b"tail!")],
+            8192 + 5,
+        ));
+        let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        let data = std::fs::read(out.rootfs.join("big")).unwrap();
+        assert_eq!(data.len(), 8192 + 5, "logical size, holes included");
+        assert_eq!(&data[..512], &head);
+        assert!(data[512..8192].iter().all(|&b| b == 0), "hole is zeros");
+        assert_eq!(&data[8192..], b"tail!");
+        assert_eq!(out.skipped_special_files, 0);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn unknown_entry_type_is_a_loud_error_not_a_silent_drop() {
+        let base = temp("unknown-type");
+        let layer = gz(&tar(&[Entry {
+            name: "vol",
+            mode: 0o644,
+            kind: b'V', // GNU volume header; not a filesystem object we know
+            link: "",
+            data: b"",
+        }]));
+        let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+        let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported tar entry type"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn explicit_dir_entry_replaces_a_symlink() {
+        // Layer 1 leaves `d -> real` and `e -> <host dir>`; layer 2 has
+        // explicit dir entries for both. Replacing the final component
+        // must work and must not touch the link targets.
+        let base = temp("dir-over-symlink");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let layer1 = gz(&tar(&[
+            file("real/f", 0o644, b"keep"),
+            Entry {
+                name: "d",
+                mode: 0o777,
+                kind: b'2',
+                link: "real",
+                data: b"",
+            },
+            Entry {
+                name: "e",
+                mode: 0o777,
+                kind: b'2',
+                link: leak(outside.to_string_lossy().into_owned()),
+                data: b"",
+            },
+        ]));
+        let layer2 = gz(&tar(&[
+            Entry {
+                name: "d/",
+                mode: 0o755,
+                kind: b'5',
+                link: "",
+                data: b"",
+            },
+            file("d/g", 0o644, b"upper"),
+            Entry {
+                name: "e/",
+                mode: 0o755,
+                kind: b'5',
+                link: "",
+                data: b"",
+            },
+            file("e/h", 0o644, b"upper"),
+        ]));
+        let dir = layout(
+            &base,
+            &[
+                (LAYER_GZIP_MEDIA_TYPE, layer1),
+                (LAYER_GZIP_MEDIA_TYPE, layer2),
+            ],
+            json!({}),
+        );
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        for name in ["d", "e"] {
+            let meta = std::fs::symlink_metadata(out.rootfs.join(name)).unwrap();
+            assert!(meta.is_dir(), "{name} is a real directory now");
+        }
+        assert_eq!(std::fs::read(out.rootfs.join("d/g")).unwrap(), b"upper");
+        assert_eq!(std::fs::read(out.rootfs.join("e/h")).unwrap(), b"upper");
+        assert_eq!(
+            std::fs::read(out.rootfs.join("real/f")).unwrap(),
+            b"keep",
+            "the relative link target is untouched"
+        );
+        assert!(
+            !outside.join("h").exists(),
+            "wrote through the absolute link"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn nested_image_index_is_followed() {
+        // index.json -> index blob -> manifest, as multi-arch layout
+        // copies produce. The nested index is digest-verified and
+        // arch-selected like the top level.
+        let base = temp("nested-index");
+        let layer = gz(&tar(&[file("a", 0o644, b"data")]));
+        let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+        let top: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("index.json")).unwrap()).unwrap();
+        let manifest_desc = top["manifests"][0].clone();
+        let nested = serde_json::to_vec(&json!({
+            "schemaVersion": 2, "mediaType": INDEX_MEDIA_TYPE,
+            "manifests": [manifest_desc],
+        }))
+        .unwrap();
+        let nested_digest = digest(&nested);
+        std::fs::write(dir.join("blobs/sha256").join(&nested_digest[7..]), &nested).unwrap();
+        let outer = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "manifests": [{"mediaType": INDEX_MEDIA_TYPE,
+                           "digest": nested_digest, "size": nested.len(),
+                           "platform": {"architecture": arch(), "os": "linux"}}],
+        }))
+        .unwrap();
+        std::fs::write(dir.join("index.json"), outer).unwrap();
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        assert_eq!(std::fs::read(out.rootfs.join("a")).unwrap(), b"data");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn whiteout_then_implicit_recreate_does_not_inherit_stale_dir_mode() {
+        // The one case only forget_dir_modes protects: layer 2 whiteouts
+        // `d` and recreates it implicitly via `d/g` (no explicit `d/`
+        // entry), so the recreated dir must not get layer 1's 0751.
+        let base = temp("whiteout-recreate");
+        let layer1 = gz(&tar(&[
+            Entry {
+                name: "d/",
+                mode: 0o751,
+                kind: b'5',
+                link: "",
+                data: b"",
+            },
+            file("d/f", 0o644, b"lower"),
+        ]));
+        let layer2 = gz(&tar(&[
+            file(".wh.d", 0o644, b""),
+            file("d/g", 0o644, b"upper"),
+        ]));
+        let dir = layout(
+            &base,
+            &[
+                (LAYER_GZIP_MEDIA_TYPE, layer1),
+                (LAYER_GZIP_MEDIA_TYPE, layer2),
+            ],
+            json!({}),
+        );
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        assert_eq!(std::fs::read(out.rootfs.join("d/g")).unwrap(), b"upper");
+        assert!(!out.rootfs.join("d/f").exists());
+        let mode = std::fs::metadata(out.rootfs.join("d"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o777, 0o751, "stale deferred mode applied");
         std::fs::remove_dir_all(&base).unwrap();
     }
 
