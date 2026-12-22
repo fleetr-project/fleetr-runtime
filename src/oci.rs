@@ -268,14 +268,17 @@ fn safe_components(raw: &[u8], what: &str) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Validates a symlink target: relative, and resolving it lexically from
-/// the link's parent directory stays inside the rootfs.
+/// Validates a symlink target. Absolute targets are preserved verbatim:
+/// real images contain them (e.g. Debian ca-certificates links into
+/// `/usr/share/...`), and once the container pivot_roots into the rootfs
+/// they resolve inside it. The host-side danger is *following* such a
+/// link during extraction, which the unpacker never does: writes through
+/// a planted symlink dir are rejected, removal never follows links, and
+/// deferred directory chmods verify the path is still a real directory.
+/// Relative targets must resolve lexically inside the rootfs.
 fn check_symlink_target(parent: &[PathBuf], raw: &[u8]) -> io::Result<PathBuf> {
     if raw.first() == Some(&b'/') {
-        return Err(invalid(format!(
-            "symlink target {:?} is absolute; it would escape the rootfs",
-            String::from_utf8_lossy(raw)
-        )));
+        return Ok(PathBuf::from(OsStr::from_bytes(raw)));
     }
     // Lexical resolution: depth starts at the link's parent depth; `..`
     // may climb within the rootfs but never above it. A `..` after a
@@ -374,12 +377,22 @@ struct Unpacker {
 }
 
 impl Unpacker {
+    /// Drops deferred modes for `path` and everything under it. Called
+    /// when a whiteout or a replacement removes a directory a lower
+    /// layer gave an explicit mode, so the stale mode is not applied to
+    /// whatever (if anything) takes its place.
+    fn forget_dir_modes(&mut self, path: &Path) {
+        self.dir_modes.retain(|dir, _| !dir.starts_with(path));
+    }
+
     fn apply_whiteout(&mut self, parent: &[PathBuf], name: &[u8]) -> io::Result<bool> {
         if name == b".wh..wh..opq" {
             // Opaque dir: hide everything lower layers put in the parent.
             let dir = create_parents(&self.root, parent)?;
             for entry in std::fs::read_dir(&dir)? {
-                remove_tree(&entry?.path())?;
+                let path = entry?.path();
+                self.forget_dir_modes(&path);
+                remove_tree(&path)?;
             }
             return Ok(true);
         }
@@ -391,7 +404,9 @@ impl Unpacker {
                 )));
             }
             let dir = create_parents(&self.root, parent)?;
-            remove_tree(&dir.join(OsStr::from_bytes(victim)))?;
+            let path = dir.join(OsStr::from_bytes(victim));
+            self.forget_dir_modes(&path);
+            remove_tree(&path)?;
             return Ok(true);
         }
         Ok(false)
@@ -407,7 +422,10 @@ impl Unpacker {
         for entry in archive.entries()? {
             let mut entry = entry?;
             let header = entry.header().clone();
-            let raw_path = header.path_bytes().into_owned();
+            // entry.*_bytes(), not header.*_bytes(): only the entry
+            // accessors apply pax/GNU long-name records, which real
+            // layers use for paths over 100 bytes.
+            let raw_path = entry.path_bytes().into_owned();
             let components = safe_components(&raw_path, "layer entry")?;
             if components.is_empty() {
                 continue; // the root dir itself
@@ -428,22 +446,24 @@ impl Unpacker {
             } else if kind.is_file() || kind == tar::EntryType::Continuous {
                 let dir = create_parents(&self.root, parent)?;
                 let path = dir.join(name);
+                self.forget_dir_modes(&path);
                 remove_tree(&path)?;
                 let mut file = std::fs::File::create(&path)?;
                 io::copy(&mut entry, &mut file)?;
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
             } else if kind == tar::EntryType::Symlink {
-                let raw_target = header
+                let raw_target = entry
                     .link_name_bytes()
                     .ok_or_else(|| invalid("symlink entry without a target".into()))?
                     .into_owned();
                 let target = check_symlink_target(parent, &raw_target)?;
                 let dir = create_parents(&self.root, parent)?;
                 let path = dir.join(name);
+                self.forget_dir_modes(&path);
                 remove_tree(&path)?;
                 std::os::unix::fs::symlink(&target, &path)?;
             } else if kind == tar::EntryType::Link {
-                let raw_target = header
+                let raw_target = entry
                     .link_name_bytes()
                     .ok_or_else(|| invalid("hardlink entry without a target".into()))?
                     .into_owned();
@@ -475,6 +495,7 @@ impl Unpacker {
                 }
                 let dir = create_parents(&self.root, parent)?;
                 let path = dir.join(name);
+                self.forget_dir_modes(&path);
                 remove_tree(&path)?;
                 std::fs::hard_link(&src, &path)?;
             } else if matches!(
@@ -496,9 +517,11 @@ impl Unpacker {
 /// the rootfs path and the image config's Entrypoint/Cmd/Env/WorkingDir.
 ///
 /// Extraction is path-traversal-proof: absolute or `..` entry paths,
-/// symlink/hardlink targets escaping the rootfs, and writes through a
-/// planted symlink are all rejected, so a hostile layer cannot write
-/// outside `rootfs_dir`.
+/// relative symlink targets and hardlink targets escaping the rootfs,
+/// and writes through a planted symlink are all rejected, so a hostile
+/// layer cannot write outside `rootfs_dir`. Absolute symlink targets are
+/// preserved verbatim (they resolve inside the rootfs after pivot_root)
+/// and are never followed during extraction.
 pub fn unpack_layout(layout_dir: &Path, rootfs_dir: &Path) -> io::Result<UnpackedImage> {
     let index = parse_json(&std::fs::read(layout_dir.join("index.json"))?, "index.json")?;
     let manifest_desc = select_manifest(&index)?;
@@ -557,7 +580,18 @@ pub fn unpack_layout(layout_dir: &Path, rootfs_dir: &Path) -> io::Result<Unpacke
     let mut dirs: Vec<_> = unpacker.dir_modes.into_iter().collect();
     dirs.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
     for (dir, mode) in dirs {
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))?;
+        // A later layer may have removed or replaced the directory
+        // (whiteout, file, symlink). Only chmod a path that is still a
+        // real directory: set_permissions follows symlinks, so chmodding
+        // a planted `d -> /etc/...` would hit a host file.
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(UnpackedImage {
         rootfs: root,
@@ -801,16 +835,6 @@ mod reader_tests {
             ("dotdot", vec![file("../escape", 0o644, b"x")]),
             ("absolute", vec![file("/escape", 0o644, b"x")]),
             (
-                "abs-symlink",
-                vec![Entry {
-                    name: "link",
-                    mode: 0o777,
-                    kind: b'2',
-                    link: "/etc/passwd",
-                    data: b"",
-                }],
-            ),
-            (
                 "escaping-symlink",
                 vec![Entry {
                     name: "a/link",
@@ -890,6 +914,209 @@ mod reader_tests {
         let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(!base.join("rootfs/sub/evil").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Leaks a string to `&'static str` so tests can build entries with
+    /// computed (long) names/targets.
+    fn leak(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    /// One pax extended-header record (`<len> <key>=<value>\n`).
+    fn pax_record(key: &str, value: &str) -> &'static [u8] {
+        let body = format!(" {key}={value}\n");
+        let mut len = body.len() + 1;
+        while len.to_string().len() + body.len() != len {
+            len = len.to_string().len() + body.len();
+        }
+        Box::leak(format!("{len}{body}").into_bytes().into_boxed_slice())
+    }
+
+    #[test]
+    fn pax_and_gnu_long_paths_and_link_names_are_not_truncated() {
+        // >100-byte path via a pax header, >100-byte symlink target via
+        // pax linkpath, and a second >100-byte path via a GNU longname
+        // record. header.path_bytes() would silently truncate all three
+        // to the 100-byte ustar fields.
+        let base = temp("long-names");
+        let long_dir = format!("{}/{}", "a".repeat(60), "b".repeat(60));
+        let long_file = format!("{long_dir}/file");
+        let long_target = format!("{}/{}", "c".repeat(60), "d".repeat(60));
+        let gnu_file = format!("{}/{}/gnu-file", "e".repeat(60), "f".repeat(60));
+        let layer = gz(&tar(&[
+            Entry {
+                name: "PaxHeaders/file",
+                mode: 0o644,
+                kind: b'x',
+                link: "",
+                data: pax_record("path", &long_file),
+            },
+            file(leak(long_file[..100].to_owned()), 0o644, b"pax-data"),
+            Entry {
+                name: "PaxHeaders/link",
+                mode: 0o644,
+                kind: b'x',
+                link: "",
+                data: pax_record("linkpath", &long_target),
+            },
+            Entry {
+                name: "long-link",
+                mode: 0o777,
+                kind: b'2',
+                link: leak(long_target[..100].to_owned()),
+                data: b"",
+            },
+            Entry {
+                name: "././@LongLink",
+                mode: 0o644,
+                kind: b'L',
+                link: "",
+                data: Box::leak(format!("{gnu_file}\0").into_bytes().into_boxed_slice()),
+            },
+            file(leak(gnu_file[..100].to_owned()), 0o644, b"gnu-data"),
+        ]));
+        let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        assert_eq!(
+            std::fs::read(out.rootfs.join(&long_file)).unwrap(),
+            b"pax-data",
+            "pax long path must land at the full path"
+        );
+        assert_eq!(
+            std::fs::read_link(out.rootfs.join("long-link")).unwrap(),
+            Path::new(&long_target),
+            "pax long link name must be preserved in full"
+        );
+        assert_eq!(
+            std::fs::read(out.rootfs.join(&gnu_file)).unwrap(),
+            b"gnu-data",
+            "GNU longname path must land at the full path"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn whiteout_of_explicit_dir_and_dir_replaced_by_symlink() {
+        // Whiteout of a dir that had an explicit mode: unpack must
+        // succeed (the deferred chmod must not hit a missing path).
+        let base = temp("whiteout-dir");
+        let layer1 = gz(&tar(&[
+            Entry {
+                name: "d/",
+                mode: 0o755,
+                kind: b'5',
+                link: "",
+                data: b"",
+            },
+            file("d/f", 0o644, b"x"),
+        ]));
+        let layer2 = gz(&tar(&[file(".wh.d", 0o644, b"")]));
+        let dir = layout(
+            &base,
+            &[
+                (LAYER_GZIP_MEDIA_TYPE, layer1),
+                (LAYER_GZIP_MEDIA_TYPE, layer2),
+            ],
+            json!({}),
+        );
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        assert!(
+            std::fs::symlink_metadata(out.rootfs.join("d")).is_err(),
+            "whiteout removes the explicit dir"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+
+        // Dir replaced by a symlink: the deferred dir mode must not be
+        // applied through the link to its target.
+        let base = temp("dir-to-symlink");
+        let layer1 = gz(&tar(&[
+            Entry {
+                name: "d/",
+                mode: 0o751,
+                kind: b'5',
+                link: "",
+                data: b"",
+            },
+            file("t", 0o644, b"x"),
+        ]));
+        let layer2 = gz(&tar(&[Entry {
+            name: "d",
+            mode: 0o777,
+            kind: b'2',
+            link: "t",
+            data: b"",
+        }]));
+        let dir = layout(
+            &base,
+            &[
+                (LAYER_GZIP_MEDIA_TYPE, layer1),
+                (LAYER_GZIP_MEDIA_TYPE, layer2),
+            ],
+            json!({}),
+        );
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        assert_eq!(
+            std::fs::read_link(out.rootfs.join("d")).unwrap(),
+            Path::new("t")
+        );
+        let mode = std::fs::metadata(out.rootfs.join("t"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o644, "stale dir mode must not chmod t");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn absolute_symlinks_are_preserved_but_never_followed() {
+        // Real images ship absolute links (ca-certificates style); they
+        // resolve inside the rootfs after pivot_root, so preserve them.
+        let base = temp("abs-symlink");
+        let layer = gz(&tar(&[
+            file("usr/bin/foo", 0o755, b"bin"),
+            Entry {
+                name: "bin-foo",
+                mode: 0o777,
+                kind: b'2',
+                link: "/usr/bin/foo",
+                data: b"",
+            },
+        ]));
+        let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        assert_eq!(
+            std::fs::read_link(out.rootfs.join("bin-foo")).unwrap(),
+            Path::new("/usr/bin/foo"),
+            "absolute symlink target preserved verbatim"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+
+        // But an absolute symlink dir must never be written through: a
+        // planted `d -> <host dir>` plus an upper-layer `d/evil` is
+        // rejected and writes nothing outside the rootfs.
+        let base = temp("abs-symlink-dir");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let layer1 = gz(&tar(&[Entry {
+            name: "d",
+            mode: 0o777,
+            kind: b'2',
+            link: leak(outside.to_string_lossy().into_owned()),
+            data: b"",
+        }]));
+        let layer2 = gz(&tar(&[file("d/evil", 0o644, b"x")]));
+        let dir = layout(
+            &base,
+            &[
+                (LAYER_GZIP_MEDIA_TYPE, layer1),
+                (LAYER_GZIP_MEDIA_TYPE, layer2),
+            ],
+            json!({}),
+        );
+        let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!outside.join("evil").exists(), "wrote outside the rootfs");
         std::fs::remove_dir_all(&base).unwrap();
     }
 
