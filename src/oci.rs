@@ -411,6 +411,38 @@ fn create_parents(root: &Path, components: &[PathBuf]) -> io::Result<PathBuf> {
     Ok(cur)
 }
 
+/// Resolves `root/<components>` only if every component already exists
+/// as a real directory; returns `None` when any component is missing or
+/// not a directory. Whiteouts use this: a whiteout hides a lower-layer
+/// object, so it must never create its parent directories (a layer
+/// holding only `a/b/.wh.c` would otherwise leave empty `a/b/` behind).
+/// A symlinked component is still rejected, never followed. Existing
+/// directories are made owner-writable so the removal can proceed.
+fn existing_parent(root: &Path, components: &[PathBuf]) -> io::Result<Option<PathBuf>> {
+    let mut cur = root.to_path_buf();
+    for comp in components {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(invalid(format!(
+                    "layer path passes through symlink {}; refusing to write through it",
+                    cur.display()
+                )))
+            }
+            Ok(m) if m.is_dir() => {
+                let mode = m.permissions().mode();
+                if mode & 0o700 != 0o700 {
+                    std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(mode | 0o700))?;
+                }
+            }
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(cur))
+}
+
 struct Unpacker {
     root: PathBuf,
     /// Directory modes to apply after all layers (deepest last wins per
@@ -431,7 +463,11 @@ impl Unpacker {
     fn apply_whiteout(&mut self, parent: &[PathBuf], name: &[u8]) -> io::Result<bool> {
         if name == b".wh..wh..opq" {
             // Opaque dir: hide everything lower layers put in the parent.
-            let dir = create_parents(&self.root, parent)?;
+            // No existing parent directory means nothing to hide: no-op,
+            // and the whiteout must not create the directories.
+            let Some(dir) = existing_parent(&self.root, parent)? else {
+                return Ok(true);
+            };
             for entry in std::fs::read_dir(&dir)? {
                 let path = entry?.path();
                 self.forget_dir_modes(&path);
@@ -446,7 +482,9 @@ impl Unpacker {
                     String::from_utf8_lossy(name)
                 )));
             }
-            let dir = create_parents(&self.root, parent)?;
+            let Some(dir) = existing_parent(&self.root, parent)? else {
+                return Ok(true); // victim's parent does not exist: no-op
+            };
             let path = dir.join(OsStr::from_bytes(victim));
             self.forget_dir_modes(&path);
             remove_tree(&path)?;
@@ -456,146 +494,195 @@ impl Unpacker {
     }
 
     fn unpack_layer(&mut self, data: &[u8], gzip: bool) -> io::Result<()> {
-        let reader: Box<dyn Read> = if gzip {
-            Box::new(flate2::read::GzDecoder::new(data))
+        // MultiGzDecoder, not GzDecoder: concatenated members are valid
+        // gzip, and a single-member decoder would silently truncate the
+        // layer after the first member. The layer blob is already fully
+        // in memory, so decompressing it whole costs no new bound.
+        let data: Vec<u8> = if gzip {
+            let mut out = Vec::new();
+            flate2::read::MultiGzDecoder::new(data).read_to_end(&mut out)?;
+            out
         } else {
-            Box::new(data)
+            data.to_vec()
         };
-        let mut archive = tar::Archive::new(reader);
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let header = entry.header().clone();
-            // entry.*_bytes(), not header.*_bytes(): only the entry
-            // accessors apply pax/GNU long-name records, which real
-            // layers use for paths over 100 bytes.
-            let raw_path = entry.path_bytes().into_owned();
-            let components = safe_components(&raw_path, "layer entry")?;
-            if components.is_empty() {
-                continue; // the root dir itself
-            }
-            let (name, parent) = components.split_last().unwrap();
-            if self.apply_whiteout(parent, name.as_os_str().as_bytes())? {
-                continue;
-            }
-            // Modes are preserved except setuid/setgid, which are stripped:
-            // an image must not plant a setuid binary in the rootfs.
-            // shortcut: ownership and xattrs (incl. file capabilities) are
-            // dropped; revisit if an image needs them.
-            let mode = header.mode().unwrap_or(0o644) & 0o7777 & !0o6000;
-            let kind = header.entry_type();
-            if kind.is_dir() {
-                // Only the parents go through create_parents: replacing
-                // the final component is not writing through it, so a
-                // dir entry may replace a symlink (or a regular file)
-                // a lower layer left there — type changes between
-                // layers are normal image evolution. The symlink is
-                // removed, never followed. An existing real directory
-                // merges, as before.
-                let parent_dir = create_parents(&self.root, parent)?;
-                let dir = parent_dir.join(name);
-                match std::fs::symlink_metadata(&dir) {
-                    Ok(m) if m.is_dir() => {
-                        let existing = m.permissions().mode();
-                        if existing & 0o700 != 0o700 {
-                            std::fs::set_permissions(
-                                &dir,
-                                std::fs::Permissions::from_mode(existing | 0o700),
-                            )?;
+        // A multi-member gzip layer is also several tar archives back to
+        // back, each with its own end-of-archive marker, and one
+        // Archive stops at the first marker. Keep opening archives at
+        // the cursor until only zero padding (or nothing) remains, so
+        // entries after a marker are unpacked, not silently dropped.
+        let mut cursor = io::Cursor::new(data);
+        while cursor.position() < cursor.get_ref().len() as u64
+            && cursor.get_ref()[cursor.position() as usize..]
+                .iter()
+                .any(|&b| b != 0)
+        {
+            let mut archive = tar::Archive::new(&mut cursor);
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                let header = entry.header().clone();
+                // entry.*_bytes(), not header.*_bytes(): only the entry
+                // accessors apply pax/GNU long-name records, which real
+                // layers use for paths over 100 bytes.
+                // Pax-encoded GNU sparse files (`GNU.sparse.*` keys, what
+                // `tar --format=posix --sparse` emits) carry a dummy header
+                // name (`./GNUSparseFile.<pid>/<name>`) and a sparse map
+                // prepended to the data. The tar reader applies pax
+                // path/linkpath but not these keys, so unpacking as a plain
+                // file would silently land corrupt content at the dummy
+                // path. Refuse loudly, naming the real file, instead.
+                // shortcut: implement GNU.sparse 1.0 expansion if a real
+                // image ever ships sparse files in a layer.
+                if let Some(pax) = entry.pax_extensions()? {
+                    let mut sparse_name = None;
+                    let mut is_sparse = false;
+                    for ext in pax {
+                        let ext = ext?;
+                        if ext.key_bytes().starts_with(b"GNU.sparse.") {
+                            is_sparse = true;
+                            if ext.key_bytes() == b"GNU.sparse.name" {
+                                sparse_name =
+                                    Some(String::from_utf8_lossy(ext.value_bytes()).into_owned());
+                            }
                         }
                     }
-                    Ok(_) => {
-                        self.forget_dir_modes(&dir);
-                        remove_tree(&dir)?;
-                        std::fs::create_dir(&dir)?;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        std::fs::create_dir(&dir)?;
-                    }
-                    Err(e) => return Err(e),
-                }
-                self.dir_modes.insert(dir, mode);
-            } else if kind.is_file()
-                || kind == tar::EntryType::Continuous
-                || kind == tar::EntryType::GNUSparse
-            {
-                // The tar reader expands GNU sparse entries on read, so
-                // io::copy below lands the full logical content
-                // (holes as zeros).
-                let dir = create_parents(&self.root, parent)?;
-                let path = dir.join(name);
-                self.forget_dir_modes(&path);
-                remove_tree(&path)?;
-                let mut file = std::fs::File::create(&path)?;
-                io::copy(&mut entry, &mut file)?;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
-            } else if kind == tar::EntryType::Symlink {
-                let raw_target = entry
-                    .link_name_bytes()
-                    .ok_or_else(|| invalid("symlink entry without a target".into()))?
-                    .into_owned();
-                let target = check_symlink_target(parent, &raw_target)?;
-                let dir = create_parents(&self.root, parent)?;
-                let path = dir.join(name);
-                self.forget_dir_modes(&path);
-                remove_tree(&path)?;
-                std::os::unix::fs::symlink(&target, &path)?;
-            } else if kind == tar::EntryType::Link {
-                let raw_target = entry
-                    .link_name_bytes()
-                    .ok_or_else(|| invalid("hardlink entry without a target".into()))?
-                    .into_owned();
-                // Hardlink names are rootfs-relative.
-                let target_components = safe_components(&raw_target, "hardlink target")?;
-                if target_components.is_empty() {
-                    return Err(invalid("hardlink target is empty".into()));
-                }
-                let (tname, tparent) = target_components.split_last().unwrap();
-                // The source must be a plain file inside the rootfs, not
-                // reached through a symlink.
-                let mut src = self.root.clone();
-                for comp in tparent {
-                    src.push(comp);
-                    if std::fs::symlink_metadata(&src)?.file_type().is_symlink() {
+                    if is_sparse {
                         return Err(invalid(format!(
-                            "hardlink target {:?} passes through a symlink",
+                        "pax GNU sparse file {:?} is not supported;                          refusing to unpack it as a plain file",
+                        sparse_name.unwrap_or_else(|| {
+                            String::from_utf8_lossy(&entry.path_bytes()).into_owned()
+                        })
+                    )));
+                    }
+                }
+                let raw_path = entry.path_bytes().into_owned();
+                let components = safe_components(&raw_path, "layer entry")?;
+                if components.is_empty() {
+                    continue; // the root dir itself
+                }
+                let (name, parent) = components.split_last().unwrap();
+                if self.apply_whiteout(parent, name.as_os_str().as_bytes())? {
+                    continue;
+                }
+                // Modes are preserved except setuid/setgid, which are stripped:
+                // an image must not plant a setuid binary in the rootfs.
+                // shortcut: ownership and xattrs (incl. file capabilities) are
+                // dropped; revisit if an image needs them.
+                let mode = header.mode().unwrap_or(0o644) & 0o7777 & !0o6000;
+                let kind = header.entry_type();
+                if kind.is_dir() {
+                    // Only the parents go through create_parents: replacing
+                    // the final component is not writing through it, so a
+                    // dir entry may replace a symlink (or a regular file)
+                    // a lower layer left there — type changes between
+                    // layers are normal image evolution. The symlink is
+                    // removed, never followed. An existing real directory
+                    // merges, as before.
+                    let parent_dir = create_parents(&self.root, parent)?;
+                    let dir = parent_dir.join(name);
+                    match std::fs::symlink_metadata(&dir) {
+                        Ok(m) if m.is_dir() => {
+                            let existing = m.permissions().mode();
+                            if existing & 0o700 != 0o700 {
+                                std::fs::set_permissions(
+                                    &dir,
+                                    std::fs::Permissions::from_mode(existing | 0o700),
+                                )?;
+                            }
+                        }
+                        Ok(_) => {
+                            self.forget_dir_modes(&dir);
+                            remove_tree(&dir)?;
+                            std::fs::create_dir(&dir)?;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            std::fs::create_dir(&dir)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    self.dir_modes.insert(dir, mode);
+                } else if kind.is_file()
+                    || kind == tar::EntryType::Continuous
+                    || kind == tar::EntryType::GNUSparse
+                {
+                    // The tar reader expands GNU sparse entries on read, so
+                    // io::copy below lands the full logical content
+                    // (holes as zeros).
+                    let dir = create_parents(&self.root, parent)?;
+                    let path = dir.join(name);
+                    self.forget_dir_modes(&path);
+                    remove_tree(&path)?;
+                    let mut file = std::fs::File::create(&path)?;
+                    io::copy(&mut entry, &mut file)?;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+                } else if kind == tar::EntryType::Symlink {
+                    let raw_target = entry
+                        .link_name_bytes()
+                        .ok_or_else(|| invalid("symlink entry without a target".into()))?
+                        .into_owned();
+                    let target = check_symlink_target(parent, &raw_target)?;
+                    let dir = create_parents(&self.root, parent)?;
+                    let path = dir.join(name);
+                    self.forget_dir_modes(&path);
+                    remove_tree(&path)?;
+                    std::os::unix::fs::symlink(&target, &path)?;
+                } else if kind == tar::EntryType::Link {
+                    let raw_target = entry
+                        .link_name_bytes()
+                        .ok_or_else(|| invalid("hardlink entry without a target".into()))?
+                        .into_owned();
+                    // Hardlink names are rootfs-relative.
+                    let target_components = safe_components(&raw_target, "hardlink target")?;
+                    if target_components.is_empty() {
+                        return Err(invalid("hardlink target is empty".into()));
+                    }
+                    let (tname, tparent) = target_components.split_last().unwrap();
+                    // The source must be a plain file inside the rootfs, not
+                    // reached through a symlink.
+                    let mut src = self.root.clone();
+                    for comp in tparent {
+                        src.push(comp);
+                        if std::fs::symlink_metadata(&src)?.file_type().is_symlink() {
+                            return Err(invalid(format!(
+                                "hardlink target {:?} passes through a symlink",
+                                String::from_utf8_lossy(&raw_target)
+                            )));
+                        }
+                    }
+                    src.push(tname);
+                    let meta = std::fs::symlink_metadata(&src)?;
+                    if !meta.is_file() {
+                        return Err(invalid(format!(
+                            "hardlink target {:?} is not a regular file in the rootfs",
                             String::from_utf8_lossy(&raw_target)
                         )));
                     }
-                }
-                src.push(tname);
-                let meta = std::fs::symlink_metadata(&src)?;
-                if !meta.is_file() {
+                    let dir = create_parents(&self.root, parent)?;
+                    let path = dir.join(name);
+                    self.forget_dir_modes(&path);
+                    remove_tree(&path)?;
+                    std::fs::hard_link(&src, &path)?;
+                } else if matches!(
+                    kind,
+                    tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo
+                ) {
+                    self.skipped_special_files += 1;
+                } else if kind == tar::EntryType::XGlobalHeader {
+                    // Pax global header: archive metadata, no filesystem
+                    // object. (Local pax and GNU long-name records are
+                    // consumed by the tar reader and never yielded.)
+                } else {
+                    // Anything else may carry a filesystem object this
+                    // unpacker does not understand. Dropping it silently
+                    // would hand the caller an incomplete rootfs that
+                    // looks like a successful unpack, so fail loudly.
                     return Err(invalid(format!(
-                        "hardlink target {:?} is not a regular file in the rootfs",
-                        String::from_utf8_lossy(&raw_target)
+                        "unsupported tar entry type {:?} ({:#04x}) for {:?}; \
+                     refusing to drop it silently",
+                        kind,
+                        kind.as_byte(),
+                        String::from_utf8_lossy(&raw_path)
                     )));
                 }
-                let dir = create_parents(&self.root, parent)?;
-                let path = dir.join(name);
-                self.forget_dir_modes(&path);
-                remove_tree(&path)?;
-                std::fs::hard_link(&src, &path)?;
-            } else if matches!(
-                kind,
-                tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo
-            ) {
-                self.skipped_special_files += 1;
-            } else if kind == tar::EntryType::XGlobalHeader {
-                // Pax global header: archive metadata, no filesystem
-                // object. (Local pax and GNU long-name records are
-                // consumed by the tar reader and never yielded.)
-            } else {
-                // Anything else may carry a filesystem object this
-                // unpacker does not understand. Dropping it silently
-                // would hand the caller an incomplete rootfs that
-                // looks like a successful unpack, so fail loudly.
-                return Err(invalid(format!(
-                    "unsupported tar entry type {:?} ({:#04x}) for {:?}; \
-                     refusing to drop it silently",
-                    kind,
-                    kind.as_byte(),
-                    String::from_utf8_lossy(&raw_path)
-                )));
             }
         }
         Ok(())
@@ -1435,6 +1522,116 @@ mod reader_tests {
         let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
         assert!(err.to_string().contains(other), "{err}");
         assert!(err.to_string().contains(arch()), "{err}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn pax_gnu_sparse_file_is_a_loud_error_not_corrupt_output() {
+        // `tar --format=posix --sparse` shape: a pax header carrying
+        // GNU.sparse.* keys, a dummy header name, and the sparse map
+        // prepended to the stored data. Unpacking it as a plain file
+        // would silently land corrupt content at the dummy path.
+        let base = temp("pax-sparse");
+        let mut pax = Vec::new();
+        for (k, v) in [
+            ("GNU.sparse.major", "1"),
+            ("GNU.sparse.minor", "0"),
+            ("GNU.sparse.name", "big"),
+            ("GNU.sparse.realsize", "8197"),
+        ] {
+            pax.extend_from_slice(pax_record(k, v));
+        }
+        let pax: &'static [u8] = Box::leak(pax.into_boxed_slice());
+        let layer = gz(&tar(&[
+            Entry {
+                name: "PaxHeaders/big",
+                mode: 0o644,
+                kind: b'x',
+                link: "",
+                data: pax,
+            },
+            file("./GNUSparseFile.1234/big", 0o644, b"1\n0\n5\nhello"),
+        ]));
+        let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+        let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
+        assert!(err.to_string().contains("GNU sparse"), "{err}");
+        assert!(err.to_string().contains("big"), "{err}");
+        assert!(
+            !base.join("rootfs/GNUSparseFile.1234").exists(),
+            "dummy sparse path must not be created"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn multi_member_gzip_layer_unpacks_every_member() {
+        // Concatenated gzip members are valid gzip; a single-member
+        // decoder silently drops everything after the first member.
+        let base = temp("multi-gzip");
+        let mut layer = gz(&tar(&[file("a", 0o644, b"first")]));
+        layer.extend_from_slice(&gz(&tar(&[file("b", 0o644, b"second")])));
+        let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        assert_eq!(std::fs::read(out.rootfs.join("a")).unwrap(), b"first");
+        assert_eq!(std::fs::read(out.rootfs.join("b")).unwrap(), b"second");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn whiteout_with_missing_parent_creates_nothing() {
+        // A whiteout hides a lower-layer object; with no parent
+        // directory there is nothing to hide, and the whiteout must
+        // not create the directories it names.
+        let base = temp("whiteout-no-parent");
+        let layer1 = gz(&tar(&[file("x", 0o644, b"keep")]));
+        let layer2 = gz(&tar(&[
+            file("a/b/.wh.c", 0o644, b""),
+            file("d/.wh..wh..opq", 0o644, b""),
+            file(".wh.not-there", 0o644, b""),
+        ]));
+        let dir = layout(
+            &base,
+            &[
+                (LAYER_GZIP_MEDIA_TYPE, layer1),
+                (LAYER_GZIP_MEDIA_TYPE, layer2),
+            ],
+            json!({}),
+        );
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        assert_eq!(std::fs::read(out.rootfs.join("x")).unwrap(), b"keep");
+        assert!(!out.rootfs.join("a").exists(), "whiteout created a/");
+        assert!(!out.rootfs.join("d").exists(), "opaque whiteout created d/");
+        std::fs::remove_dir_all(&base).unwrap();
+
+        // But a whiteout under a symlinked parent is still rejected:
+        // descending would delete through the link.
+        let base = temp("whiteout-symlink-parent");
+        let layer1 = gz(&tar(&[
+            file("real/c", 0o644, b"keep"),
+            Entry {
+                name: "link",
+                mode: 0o777,
+                kind: b'2',
+                link: "real",
+                data: b"",
+            },
+        ]));
+        let layer2 = gz(&tar(&[file("link/.wh.c", 0o644, b"")]));
+        let dir = layout(
+            &base,
+            &[
+                (LAYER_GZIP_MEDIA_TYPE, layer1),
+                (LAYER_GZIP_MEDIA_TYPE, layer2),
+            ],
+            json!({}),
+        );
+        let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(
+            std::fs::read(base.join("rootfs/real/c")).unwrap(),
+            b"keep",
+            "whiteout must not delete through the symlink"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
