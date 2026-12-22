@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 serde_json = "1.0.157"
 sha2 = "0.10"
+tar = "0.4"
+flate2 = "1"
 
 # The syscall boundary is Linux-only; non-Linux targets get the stub
 # Runtime (src/stub.rs) and must not need libc at all (fleetr-runtime#13).
