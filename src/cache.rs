@@ -37,7 +37,7 @@ use crate::registry::{pull_impl, ImageReference, PullError, Transport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Whether a start may use the cache or must talk to the registry
 /// (the `imagePullPolicy` equivalent; the adapter reads it from
@@ -743,58 +743,28 @@ fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), PullE
     Ok(())
 }
 
-/// Cross-process lock via `create_new` on a lock file: the holder
-/// deletes it on drop. A lock older than 10 minutes is treated as
-/// abandoned (holder crashed) and taken over.
+/// Cross-process lock: an OS advisory lock (`flock`) on `cache.lock`,
+/// held for the whole `ensure`/`evict`. Waiters block until the holder
+/// finishes, however long a pull takes, so concurrent starts of the
+/// same image always deduplicate instead of timing out. The kernel
+/// releases the lock if the holder crashes, so no stale-takeover
+/// heuristic is needed — and the lock file itself is never deleted:
+/// unlinking it would let a waiter lock a fresh inode while the holder
+/// still holds the old one.
 struct FileLock {
-    path: PathBuf,
+    _file: std::fs::File,
 }
 
 impl FileLock {
     fn acquire(dir: &Path) -> Result<Self, PullError> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join("cache.lock");
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(FileLock { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .map(|t| {
-                            t.elapsed()
-                                .map(|age| age > Duration::from_secs(600))
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(false);
-                    if stale {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    if std::time::Instant::now() > deadline {
-                        return Err(PullError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!("waiting for image cache lock {}", path.display()),
-                        )));
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(e) => return Err(PullError::Io(e)),
-            }
-        }
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("cache.lock"))?;
+        file.lock()?;
+        Ok(FileLock { _file: file })
     }
 }
 
@@ -859,6 +829,7 @@ mod tests {
     use crate::registry::Response;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     type Recorded = (String, Vec<(String, String)>);
 
@@ -1157,6 +1128,38 @@ mod tests {
         assert_eq!(a.manifest_digest, b.manifest_digest);
         assert_ne!(a.from_cache, b.from_cache, "exactly one pull, one hit");
         assert_eq!(fixture.count("/manifests/"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_lock_waits_for_holder_and_ignores_leftover_lock_file() {
+        let dir = temp_dir("lock");
+        let locks = dir.join("locks");
+        std::fs::create_dir_all(&locks).unwrap();
+        // A leftover lock file (holder crashed, or a previous run) must
+        // not block or be "taken over" by age: only the OS lock counts.
+        // The old create_new lock would wait out its 120s timeout here.
+        std::fs::write(locks.join("cache.lock"), "99999\n").unwrap();
+        let held = FileLock::acquire(&locks).unwrap();
+
+        // While held, a second acquirer blocks (no timeout, no steal).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter_dir = locks.clone();
+        let waiter = std::thread::spawn(move || {
+            let _lock = FileLock::acquire(&waiter_dir).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "second acquire must wait for the holder"
+        );
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("waiter acquires once the holder releases");
+        waiter.join().unwrap();
+        // Dropping never unlinks the lock file, so no waiter can end up
+        // locking a different inode than a live holder.
+        assert!(locks.join("cache.lock").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
