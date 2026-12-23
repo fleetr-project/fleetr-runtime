@@ -4,6 +4,7 @@
 //! crate root stays portable (fleetr-runtime#13).
 
 use crate::cgroup;
+use crate::ipam;
 use crate::netlink;
 use crate::{
     host_veth_name, peer_veth_name, valid_id, Info, Ipv4Net, Layout, Limits, Network, RootfsMode,
@@ -50,7 +51,7 @@ struct Container {
     /// The Pod's IP (docs/networking.md): from `Network::New`, copied
     /// from the sibling for `Network::Join`, `None` for host networking
     /// and legacy records. Persisted in the record; the agent's IPAM
-    /// (fleetr-runtime#29) reads the allocated set from these.
+    /// reads the allocated set from these (`Runtime::record_allocations`).
     pod_ip: Option<Ipv4Addr>,
     cgroup: cgroup::Plan,
     dir: PathBuf,
@@ -113,9 +114,15 @@ fn encode_record(record: &Record) -> Vec<u8> {
     };
     let network = match &record.spec.network {
         Network::Host => serde_json::json!({"mode": "host"}),
-        Network::New { ip, gateway, mtu } => serde_json::json!({
+        Network::New {
+            ip,
+            gateway,
+            prefix_len,
+            mtu,
+        } => serde_json::json!({
             "mode": "new", "ip": ip.to_string(),
-            "gateway": gateway.to_string(), "mtu": mtu,
+            "gateway": gateway.to_string(), "prefix_len": prefix_len,
+            "mtu": mtu,
         }),
         Network::Join { sibling_id } => {
             serde_json::json!({"mode": "join", "sibling_id": sibling_id})
@@ -234,6 +241,16 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
                 Some("new") => Network::New {
                     ip: ip("ip")?,
                     gateway: ip("gateway")?,
+                    // Records written before prefix_len existed used
+                    // the design's /24 slice (fleetr-runtime#28).
+                    prefix_len: match &net["prefix_len"] {
+                        serde_json::Value::Null => 24,
+                        v => v
+                            .as_u64()
+                            .and_then(|m| u8::try_from(m).ok())
+                            .filter(|m| (1..=30).contains(m))
+                            .ok_or_else(|| bad("spec.network.prefix_len"))?,
+                    },
                     mtu: net["mtu"]
                         .as_u64()
                         .and_then(|m| u32::try_from(m).ok())
@@ -251,6 +268,41 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
             }
         }
     };
+    // Network/pod_ip consistency (docs/networking.md): the record is
+    // the IPAM's allocated set, so a record whose mode and Pod IP
+    // disagree must fail visibly instead of reserving the wrong thing
+    // (or nothing). Legacy records decode as Host with no Pod IP.
+    match &network {
+        Network::Host if pod_ip.is_some() => {
+            return Err(bad("pod_ip set on a host-network record"));
+        }
+        Network::New {
+            ip,
+            gateway,
+            prefix_len,
+            ..
+        } => {
+            if pod_ip != Some(*ip) {
+                return Err(bad("pod_ip does not match spec.network.ip"));
+            }
+            let slice = Ipv4Net::new(*ip, *prefix_len).expect("prefix_len checked above");
+            if !slice.contains(*gateway)
+                || *ip == slice.network()
+                || *ip == slice.broadcast()
+                || *gateway == slice.network()
+                || *gateway == slice.broadcast()
+                || ip == gateway
+            {
+                return Err(bad("spec.network ip/gateway not usable in its prefix"));
+            }
+        }
+        Network::Join { .. } if pod_ip.is_none() => {
+            // Join copies the sibling's Pod IP into the record; without
+            // it the allocation would be invisible and reissuable.
+            return Err(bad("pod_ip missing on a join record"));
+        }
+        _ => {}
+    }
     Ok(Record {
         pid,
         start_time,
@@ -573,9 +625,9 @@ fn slice_overlap(
 }
 
 /// Configure the Pod side of a fresh netns from inside it: rename the
-/// peer veth to `eth0`, assign `ip/24`, bring up `lo` and `eth0`, and
-/// install the default route via `gateway` (docs/networking.md,
-/// Ordering; the /24 is the design's Node slice size). Runs on a
+/// peer veth to `eth0`, assign `ip`/`prefix_len` (the Node slice's
+/// mask), bring up `lo` and `eth0`, and install the default route via
+/// `gateway` (docs/networking.md, Ordering). Runs on a
 /// throwaway thread because `setns` is per-thread: the thread enters
 /// the child's netns, configures it over netlink, and exits, leaving
 /// this process's netns untouched.
@@ -584,6 +636,7 @@ fn configure_pod_netns(
     peer: &str,
     ip: Ipv4Addr,
     gateway: Ipv4Addr,
+    prefix_len: u8,
     mtu: u32,
 ) -> io::Result<()> {
     let peer = peer.to_string();
@@ -604,9 +657,9 @@ fn configure_pod_netns(
         }
         netlink::rename_link(&peer, "eth0")?;
         netlink::set_mtu("eth0", mtu)?;
-        // The design assigns ip/24: the Node slice is a /24 and the
-        // gateway is its .1 (docs/networking.md, Addressing/Ordering).
-        netlink::add_addr("eth0", ip, 24)?;
+        // eth0 carries the Node slice's prefix, not a hardcoded /24:
+        // slices are carved at the controller's mask (#29).
+        netlink::add_addr("eth0", ip, prefix_len)?;
         netlink::set_link_up("lo")?;
         netlink::set_link_up("eth0")?;
         netlink::add_default_route("eth0", gateway)
@@ -619,7 +672,7 @@ fn configure_pod_netns(
 /// host end (deterministic per-Pod name) attached to [`BRIDGE_NAME`]
 /// and up, peer moved into the child's netns and configured there.
 /// The bridge must already exist (the agent ensures it before starting
-/// Pods, fleetr-runtime#29); a missing bridge fails the start visibly,
+/// Pods); a missing bridge fails the start visibly,
 /// never a silent host-network fallback. On failure the host veth is
 /// deleted again so a failed start leaks nothing.
 fn setup_pod_network(
@@ -627,6 +680,7 @@ fn setup_pod_network(
     pod: &str,
     ip: Ipv4Addr,
     gateway: Ipv4Addr,
+    prefix_len: u8,
     mtu: u32,
 ) -> io::Result<()> {
     let bridge = netlink::list_links()?
@@ -646,7 +700,7 @@ fn setup_pod_network(
         netlink::set_master(&host, bridge.index)?;
         netlink::set_link_up(&host)?;
         netlink::move_to_netns(&peer, pid)?;
-        configure_pod_netns(pid, &peer, ip, gateway, mtu)
+        configure_pod_netns(pid, &peer, ip, gateway, prefix_len, mtu)
     })();
     if let Err(e) = wired {
         let _ = netlink::delete_link(&host);
@@ -834,11 +888,35 @@ impl Runtime {
                 }
                 (None, None)
             }
-            Network::New { ip, gateway, mtu } => {
-                if *mtu == 0 || ip.is_unspecified() || gateway.is_unspecified() || ip == gateway {
+            Network::New {
+                ip,
+                gateway,
+                prefix_len,
+                mtu,
+            } => {
+                // ip and gateway must be usable addresses of one
+                // slice under prefix_len: same network, neither the
+                // network nor the broadcast address, and distinct.
+                let slice = Ipv4Net::new(*ip, *prefix_len);
+                let usable = *mtu > 0
+                    && (1..=30).contains(prefix_len)
+                    && !ip.is_unspecified()
+                    && !gateway.is_unspecified()
+                    && ip != gateway
+                    && slice.is_some_and(|slice| {
+                        slice.contains(*gateway)
+                            && *ip != slice.network()
+                            && *ip != slice.broadcast()
+                            && *gateway != slice.network()
+                            && *gateway != slice.broadcast()
+                    });
+                if !usable {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!("bad Pod network: ip {ip}, gateway {gateway}, mtu {mtu}"),
+                        format!(
+                            "bad Pod network: ip {ip}, gateway {gateway}, \
+                             prefix_len {prefix_len}, mtu {mtu}"
+                        ),
                     ));
                 }
                 // Any live same-Pod container blocks New, whatever its
@@ -854,6 +932,28 @@ impl Runtime {
                         io::ErrorKind::AlreadyExists,
                         format!(
                             "Pod {pod:?} already has a live container; join its netns instead of creating a second one"
+                        ),
+                    ));
+                }
+                // One IP per Pod, across Pods too: another Pod's
+                // registered container holding this Pod IP — live or
+                // exited-but-retained, its record still claims the
+                // address — blocks the start. The agent's IPAM should
+                // never hand this out; refusing here keeps a buggy or
+                // racing allocator from putting two Pods on one IP.
+                // (The same Pod re-claiming its retained IP after its
+                // last container exited is the normal restart path.)
+                if let Some((other_id, other)) = self.containers.iter().find(|(other_id, c)| {
+                    other_id.as_str() != id
+                        && effective_pod(other_id, &c.spec) != pod
+                        && c.pod_ip == Some(*ip)
+                }) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "Pod IP {ip} is already allocated to Pod {:?} \
+                             (container {other_id:?}); refusing to start Pod {pod:?} with it",
+                            effective_pod(other_id, &other.spec)
                         ),
                     ));
                 }
@@ -1028,8 +1128,14 @@ impl Runtime {
         // sync pipe: veth pair, bridge attach, eth0/lo/route inside the
         // netns, then the record, then release — the workload never
         // observes a half-configured network (docs/networking.md).
-        if let Network::New { ip, gateway, mtu } = spec.network {
-            if let Err(e) = setup_pod_network(pid, &pod, ip, gateway, mtu) {
+        if let Network::New {
+            ip,
+            gateway,
+            prefix_len,
+            mtu,
+        } = spec.network
+        {
+            if let Err(e) = setup_pod_network(pid, &pod, ip, gateway, prefix_len, mtu) {
                 kill_and_reap(pid);
                 let dir = self.state_dir.join(id);
                 let _ = std::fs::remove_dir_all(&dir);
@@ -1165,8 +1271,63 @@ impl Runtime {
                 id: id.clone(),
                 pid: c.pid,
                 state: container_state(c),
+                pod: c.spec.pod.clone(),
+                container: c.spec.container.clone(),
+                pod_ip: c.pod_ip,
             })
             .collect()
+    }
+
+    /// Every container record's Pod IP claim, rescanned from the state
+    /// dir and sorted by container id: the IPAM's allocated set
+    /// (docs/networking.md). Rescanned rather than read from the
+    /// registry because adoption skips corrupt records — those must
+    /// block allocation visibly ([`ipam::IpamError::CorruptRecord`],
+    /// naming the record) instead of letting their IP be reissued.
+    /// Directories without a record claim nothing. Dead records are
+    /// included (`live: false`): their IP stays allocated until the
+    /// record is removed.
+    pub fn record_allocations(&self) -> Result<Vec<ipam::RecordAllocation>, ipam::IpamError> {
+        let entries =
+            std::fs::read_dir(&self.state_dir).map_err(|e| ipam::IpamError::CorruptRecord {
+                id: self.state_dir.display().to_string(),
+                reason: format!(
+                    "cannot scan the state dir for container records: {e}; restore access instead of removing anything"
+                ),
+            })?;
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| ipam::IpamError::CorruptRecord {
+                id: self.state_dir.display().to_string(),
+                reason: format!(
+                    "cannot scan the state dir for container records: {e}; restore access instead of removing anything"
+                ),
+            })?;
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let dir = entry.path();
+            if !valid_id(&id) || !dir.is_dir() {
+                continue;
+            }
+            let record = match read_record(&dir) {
+                Ok(Some(record)) => record,
+                Ok(None) => continue,
+                Err(e) => {
+                    return Err(ipam::IpamError::CorruptRecord {
+                        id,
+                        reason: e.to_string(),
+                    });
+                }
+            };
+            out.push(ipam::RecordAllocation {
+                live: identity_alive(record.pid, record.start_time),
+                pod: effective_pod(&id, &record.spec).to_string(),
+                container: record.spec.container.clone(),
+                pod_ip: record.pod_ip,
+                id,
+            });
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
     }
 
     /// The file holding the container's stdout and stderr.
@@ -1689,6 +1850,7 @@ mod tests {
         net.spec.network = Network::New {
             ip: "10.244.3.2".parse().unwrap(),
             gateway: "10.244.3.1".parse().unwrap(),
+            prefix_len: 24,
             mtu: 1500,
         };
         let decoded = decode_record(&encode_record(&net)).unwrap();
@@ -1700,11 +1862,47 @@ mod tests {
         };
         let decoded = decode_record(&encode_record(&join)).unwrap();
         assert_eq!(decoded.spec.network, join.spec.network);
+        // A non-/24 slice prefix round-trips (eth0 must get the slice
+        // mask, fleetr-runtime#29).
+        let mut sliced = sample_record(4323, 98767);
+        sliced.pod_ip = Some("10.244.3.130".parse().unwrap());
+        sliced.spec.network = Network::New {
+            ip: "10.244.3.130".parse().unwrap(),
+            gateway: "10.244.3.129".parse().unwrap(),
+            prefix_len: 25,
+            mtu: 1500,
+        };
+        let decoded = decode_record(&encode_record(&sliced)).unwrap();
+        assert_eq!(decoded.spec, sliced.spec);
+        // A #28-era record without prefix_len decodes as the /24 slice
+        // that design hardcoded.
+        let legacy = decode_record(
+            br#"{"pid":5,"start_time":1,"pod":"web","container":"main","pod_ip":"10.244.3.2","spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"new","ip":"10.244.3.2","gateway":"10.244.3.1","mtu":1500}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.spec.network,
+            Network::New {
+                ip: "10.244.3.2".parse().unwrap(),
+                gateway: "10.244.3.1".parse().unwrap(),
+                prefix_len: 24,
+                mtu: 1500,
+            }
+        );
+        assert_eq!(legacy.pod_ip, Some("10.244.3.2".parse().unwrap()));
         // Corrupt network fields are rejected, never guessed.
         for corrupt in [
             &br#"{"pid":5,"start_time":1,"pod_ip":"999.1.1.1","spec":{"rootfs":"/r","args":["/w"],"env":{}}}"#[..],
             br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"sideways"}}}"#,
             br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"new","ip":"10.0.0.2","gateway":"10.0.0.1","mtu":0}}}"#,
+            // Mode/pod_ip disagreement: the record is the IPAM's
+            // allocated set, so each of these must fail, not guess.
+            br#"{"pid":5,"start_time":1,"pod_ip":"10.244.3.2","spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"host"}}}"#,
+            br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"new","ip":"10.244.3.2","gateway":"10.244.3.1","prefix_len":24,"mtu":1500}}}"#,
+            br#"{"pid":5,"start_time":1,"pod_ip":"10.244.3.9","spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"new","ip":"10.244.3.2","gateway":"10.244.3.1","prefix_len":24,"mtu":1500}}}"#,
+            br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"join","sibling_id":"web.main"}}}"#,
+            br#"{"pid":5,"start_time":1,"pod_ip":"10.244.3.2","spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"new","ip":"10.244.3.2","gateway":"10.244.3.1","prefix_len":31,"mtu":1500}}}"#,
+            br#"{"pid":5,"start_time":1,"pod_ip":"10.244.3.130","spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"new","ip":"10.244.3.130","gateway":"10.244.3.1","prefix_len":25,"mtu":1500}}}"#,
         ] {
             assert_eq!(
                 decode_record(corrupt).map(|_| ()).unwrap_err().kind(),
@@ -1916,6 +2114,7 @@ mod tests {
         let (_, own_start) = proc_identity(own_pid).unwrap();
         let mut record = sample_record(own_pid, own_start);
         record.spec.pod = Some("p".into());
+        record.spec.container = Some("main".into());
         record.spec.network = network;
         record.pod_ip = pod_ip.map(|ip| ip.parse().unwrap());
         plant_record(&state_dir, "p.main", &record);
@@ -1962,6 +2161,7 @@ mod tests {
         let new = || Network::New {
             ip: "10.244.3.2".parse().unwrap(),
             gateway: "10.244.3.1".parse().unwrap(),
+            prefix_len: 24,
             mtu: 1500,
         };
         let (mut rt, state_dir) =
@@ -1983,6 +2183,247 @@ mod tests {
         // Defuse: the planted record points at this test process, and
         // Runtime::drop would SIGKILL adopted live containers.
         rt.containers.clear();
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    fn new_network(ip: &str) -> Network {
+        Network::New {
+            ip: ip.parse().unwrap(),
+            gateway: "10.244.3.1".parse().unwrap(),
+            prefix_len: 24,
+            mtu: 1500,
+        }
+    }
+
+    /// fleetr-runtime#29: `record_allocations` rescans the state dir
+    /// (records planted after construction are seen, though `list`
+    /// does not know them), dedupes by Pod through `ipam::allocated`,
+    /// and a dead record retains its IP until the record is removed.
+    #[test]
+    fn record_allocations_rescans_and_dead_record_retains_ip() {
+        let state_dir = adoption_state_dir("allocations");
+        let rt = Runtime::new(&state_dir).unwrap();
+        let own_pid = std::process::id() as i32;
+        let (_, own_start) = proc_identity(own_pid).unwrap();
+        let mut web = sample_record(own_pid, own_start);
+        web.spec.pod = Some("web".into());
+        web.spec.container = Some("main".into());
+        web.spec.network = new_network("10.244.3.2");
+        web.pod_ip = Some("10.244.3.2".parse().unwrap());
+        plant_record(&state_dir, "web.main", &web);
+        let mut side = web.clone();
+        side.spec.container = Some("side".into());
+        side.spec.network = Network::Join {
+            sibling_id: "web.main".into(),
+        };
+        plant_record(&state_dir, "web.side", &side);
+        let mut db = sample_record(i32::MAX - 1, 12345);
+        db.spec.pod = Some("db".into());
+        db.spec.container = Some("main".into());
+        db.spec.network = new_network("10.244.3.3");
+        db.pod_ip = Some("10.244.3.3".parse().unwrap());
+        plant_record(&state_dir, "db.main", &db);
+        // Legacy host record: grouped by id, reserves nothing.
+        plant_record(&state_dir, "hosty", &sample_record(i32::MAX - 1, 12345));
+        // A directory without a record claims nothing.
+        std::fs::create_dir_all(state_dir.join("leftover")).unwrap();
+
+        assert!(rt.list().is_empty(), "planted after construction");
+        let allocs = rt.record_allocations().unwrap();
+        let summary: Vec<_> = allocs
+            .iter()
+            .map(|a| {
+                (
+                    a.id.as_str(),
+                    a.pod.as_str(),
+                    a.container.as_deref(),
+                    a.pod_ip.map(|ip| ip.to_string()),
+                    a.live,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "db.main",
+                    "db",
+                    Some("main"),
+                    Some("10.244.3.3".into()),
+                    false
+                ),
+                ("hosty", "hosty", None, None, false),
+                (
+                    "web.main",
+                    "web",
+                    Some("main"),
+                    Some("10.244.3.2".into()),
+                    true
+                ),
+                (
+                    "web.side",
+                    "web",
+                    Some("side"),
+                    Some("10.244.3.2".into()),
+                    true
+                ),
+            ]
+        );
+        // Deduped by Pod; the dead db record still holds .3, so the
+        // next Pod gets .4.
+        let slice: Ipv4Net = "10.244.3.0/24".parse().unwrap();
+        let gateway: Ipv4Addr = "10.244.3.1".parse().unwrap();
+        let held = ipam::allocated(&allocs).unwrap();
+        assert_eq!(held.len(), 2);
+        assert_eq!(
+            ipam::lowest_free(slice, gateway, &held, &BTreeMap::new(), "cache").unwrap(),
+            "10.244.3.4".parse::<Ipv4Addr>().unwrap()
+        );
+        // Removing the dead record reclaims .3.
+        std::fs::remove_dir_all(state_dir.join("db.main")).unwrap();
+        let held = ipam::allocated(&rt.record_allocations().unwrap()).unwrap();
+        assert_eq!(
+            ipam::lowest_free(slice, gateway, &held, &BTreeMap::new(), "cache").unwrap(),
+            "10.244.3.3".parse::<Ipv4Addr>().unwrap()
+        );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// A corrupt record is skipped by adoption but must block
+    /// allocation visibly, naming the record, until removed; the same
+    /// for a record whose mode and Pod IP disagree.
+    #[test]
+    fn record_allocations_fails_on_corrupt_record_until_removed() {
+        let state_dir = adoption_state_dir("allocations-corrupt");
+        plant_record(&state_dir, "hosty", &sample_record(i32::MAX - 1, 12345));
+        let corrupt_dir = state_dir.join("broken.main");
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        std::fs::write(corrupt_dir.join(RECORD_FILE), "not json").unwrap();
+
+        let rt = Runtime::new(&state_dir).unwrap();
+        assert_eq!(rt.list().len(), 1, "adoption skips the corrupt record");
+        let err = rt.record_allocations().unwrap_err();
+        assert!(
+            matches!(&err, ipam::IpamError::CorruptRecord { id, .. } if id == "broken.main"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("broken.main"), "{err}");
+        assert!(
+            err.to_string().contains("remove the record directory"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&corrupt_dir).unwrap();
+        assert_eq!(rt.record_allocations().unwrap().len(), 1);
+
+        // Host mode carrying a Pod IP is corruption too.
+        let mut inconsistent = sample_record(i32::MAX - 1, 12345);
+        inconsistent.pod_ip = Some("10.244.3.2".parse().unwrap());
+        plant_record(&state_dir, "inconsistent.main", &inconsistent);
+        let err = rt.record_allocations().unwrap_err();
+        assert!(
+            matches!(&err, ipam::IpamError::CorruptRecord { id, .. } if id == "inconsistent.main"),
+            "{err:?}"
+        );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// `list` carries the Pod grouping and Pod IP (fleetr-runtime#29).
+    #[test]
+    fn list_reports_pod_container_and_pod_ip() {
+        let (mut rt, state_dir) = runtime_with_live_pod_container(
+            "list-info",
+            new_network("10.244.3.2"),
+            Some("10.244.3.2"),
+        );
+        let info = rt.list().pop().unwrap();
+        assert_eq!(info.pod.as_deref(), Some("p"));
+        assert_eq!(info.container.as_deref(), Some("main"));
+        assert_eq!(info.pod_ip, Some("10.244.3.2".parse().unwrap()));
+        // Defuse: the planted record points at this test process.
+        rt.containers.clear();
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// A New start whose Pod IP another Pod already holds — here an
+    /// exited-but-retained record — is refused with AddrInUse naming
+    /// the other Pod. The same Pod re-claiming its retained IP is not.
+    #[test]
+    fn new_start_with_another_pods_ip_is_refused() {
+        let state_dir = adoption_state_dir("duplicate-ip");
+        let mut other = sample_record(i32::MAX - 1, 12345);
+        other.spec.pod = Some("other-29-test".into());
+        other.spec.container = Some("main".into());
+        other.spec.network = new_network("10.244.3.2");
+        other.pod_ip = Some("10.244.3.2".parse().unwrap());
+        plant_record(&state_dir, "other-29-test.main", &other);
+
+        let mut rt = Runtime::new(&state_dir).unwrap();
+        let mut spec = pod_spec(new_network("10.244.3.2"));
+        spec.rootfs = state_dir.join("no-such-rootfs");
+        let err = rt.start("p.side", &spec).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{err}");
+        assert!(err.to_string().contains("other-29-test"), "{err}");
+        assert!(err.to_string().contains("10.244.3.2"), "{err}");
+        assert!(!state_dir.join("p.side").exists());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        // Same Pod, retained IP, last container exited: not AddrInUse
+        // (the start then fails on the missing rootfs instead).
+        let state_dir = adoption_state_dir("retained-ip");
+        let mut same = sample_record(i32::MAX - 1, 12345);
+        same.spec.pod = Some("same-29-test".into());
+        same.spec.container = Some("main".into());
+        same.spec.network = new_network("10.244.3.2");
+        same.pod_ip = Some("10.244.3.2".parse().unwrap());
+        plant_record(&state_dir, "same-29-test.main", &same);
+        let mut rt = Runtime::new(&state_dir).unwrap();
+        let mut spec = pod_spec(new_network("10.244.3.2"));
+        spec.pod = Some("same-29-test".into());
+        spec.rootfs = state_dir.join("no-such-rootfs");
+        let err = rt.start("same-29-test.side", &spec).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::AddrInUse, "{err}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// New validation: prefix_len bounds, ip/gateway usable in one
+    /// slice under it — refused before anything is created.
+    #[test]
+    fn new_start_rejects_unusable_ip_gateway_prefix() {
+        let state_dir = adoption_state_dir("new-validate");
+        let mut rt = Runtime::new(&state_dir).unwrap();
+        for (ip, gateway, prefix_len, mtu) in [
+            ("10.244.3.2", "10.244.3.1", 0, 1500),
+            ("10.244.3.2", "10.244.3.1", 31, 1500),
+            ("10.244.3.2", "10.244.3.1", 32, 1500),
+            ("10.244.3.0", "10.244.3.1", 24, 1500), // ip is network
+            ("10.244.3.255", "10.244.3.1", 24, 1500), // ip is broadcast
+            ("10.244.3.2", "10.244.3.0", 24, 1500), // gateway network
+            ("10.244.3.2", "10.244.3.255", 24, 1500), // gateway broadcast
+            ("10.244.3.130", "10.244.3.1", 25, 1500), // different /25s
+            ("10.244.3.2", "10.244.3.2", 24, 1500), // ip == gateway
+            ("10.244.3.2", "10.244.3.1", 24, 0),    // zero mtu
+        ] {
+            let spec = pod_spec(Network::New {
+                ip: ip.parse().unwrap(),
+                gateway: gateway.parse().unwrap(),
+                prefix_len,
+                mtu,
+            });
+            let err = rt.start("p.main", &spec).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "ip {ip} gateway {gateway} /{prefix_len} mtu {mtu}: {err}"
+            );
+            assert!(!state_dir.join("p.main").exists());
+        }
+        assert!(rt.list().is_empty());
         drop(rt);
         let _ = std::fs::remove_dir_all(&state_dir);
     }

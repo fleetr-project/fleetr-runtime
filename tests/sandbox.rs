@@ -331,9 +331,9 @@ fn uses_own_namespaces() {
             differs.push(ns);
         }
     }
-    // The default Network::Host shares the host netns (fleetr-runtime#28
-    // adds per-Pod netns as an opt-in until fleetr-runtime#29 flips the
-    // agent); the netns test below pins the isolated mode.
+    // The default Network::Host shares the host netns (per-Pod netns
+    // is opt-in at this layer; the agent chooses it); the netns test
+    // below pins the isolated mode.
     let net_same = link(&pid.to_string(), "net").unwrap() == link("self", "net").unwrap();
     rt.stop(&id, Duration::ZERO).unwrap();
     assert!(
@@ -769,6 +769,7 @@ fn pod_netns_veth_bridge_end_to_end() {
     early.network = Network::New {
         ip: "10.244.250.2".parse().unwrap(),
         gateway,
+        prefix_len: 24,
         mtu: 1500,
     };
     let err = rt.start(&id("early"), &early).unwrap_err();
@@ -804,6 +805,7 @@ fn pod_netns_veth_bridge_end_to_end() {
         s.network = Network::New {
             ip: ip.parse().unwrap(),
             gateway,
+            prefix_len: 24,
             mtu: 1500,
         };
         s
