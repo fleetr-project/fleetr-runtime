@@ -711,7 +711,11 @@ impl Runtime {
                 "mtu must be non-zero",
             ));
         }
-        if slice.prefix_len > 30 || !slice.contains(gateway) || gateway == slice.network() {
+        if slice.prefix_len > 30
+            || !slice.contains(gateway)
+            || gateway == slice.network()
+            || gateway == slice.broadcast()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("gateway {gateway} is not a usable address in slice {slice}"),
@@ -809,7 +813,27 @@ impl Runtime {
         // picks Join whenever a sibling is live, docs/networking.md).
         let pod = effective_pod(id, spec).to_string();
         let (sibling_pid, pod_ip) = match &spec.network {
-            Network::Host => (None, None),
+            Network::Host => {
+                // Symmetric to the New check below: a host-network
+                // container must not join a Pod that already has a live
+                // per-Pod netns, or the Pod's containers would silently
+                // split across two networks.
+                if self.containers.iter().any(|(other_id, c)| {
+                    other_id != id
+                        && effective_pod(other_id, &c.spec) == pod
+                        && c.pod_ip.is_some()
+                        && container_state(c) == State::Running
+                }) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "Pod {pod:?} already has a live container in its own netns; \
+                             a host-network container cannot join it"
+                        ),
+                    ));
+                }
+                (None, None)
+            }
             Network::New { ip, gateway, mtu } => {
                 if *mtu == 0 || ip.is_unspecified() || gateway.is_unspecified() || ip == gateway {
                     return Err(io::Error::new(
@@ -817,10 +841,13 @@ impl Runtime {
                         format!("bad Pod network: ip {ip}, gateway {gateway}, mtu {mtu}"),
                     ));
                 }
+                // Any live same-Pod container blocks New, whatever its
+                // network mode: a live Host container means the Pod is
+                // on host networking, and creating a netns beside it
+                // would split the Pod across two networks.
                 if self.containers.iter().any(|(other_id, c)| {
                     other_id != id
                         && effective_pod(other_id, &c.spec) == pod
-                        && c.pod_ip.is_some()
                         && container_state(c) == State::Running
                 }) {
                     return Err(io::Error::new(
@@ -851,17 +878,27 @@ impl Runtime {
                         format!("sibling container {sibling_id:?} is not running; cannot join its netns"),
                     ));
                 }
-                if let (Some(mine), Some(theirs)) = (&spec.pod, &sibling.spec.pod) {
-                    if mine != theirs {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "sibling {sibling_id:?} belongs to Pod {theirs:?}, not {mine:?}"
-                            ),
-                        ));
-                    }
+                let theirs = effective_pod(sibling_id, &sibling.spec);
+                if theirs != pod {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("sibling {sibling_id:?} belongs to Pod {theirs:?}, not {pod:?}"),
+                    ));
                 }
-                (Some(sibling.pid), sibling.pod_ip)
+                // A sibling with no Pod IP runs on host networking (or
+                // predates per-Pod netns): joining it would silently
+                // give this container host networking under a Join spec,
+                // which docs/networking.md forbids.
+                let Some(pod_ip) = sibling.pod_ip else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "sibling {sibling_id:?} has no Pod IP (host networking); \
+                             refusing to join its netns"
+                        ),
+                    ));
+                };
+                (Some(sibling.pid), Some(pod_ip))
             }
         };
         // The proc mount target is resolved on the host side before pivot_root,
@@ -1834,9 +1871,10 @@ mod tests {
         let rt = Runtime::new(&state_dir).unwrap();
         let slice = Ipv4Net::new("10.244.3.0".parse().unwrap(), 24).unwrap();
         for (gateway, mtu) in [
-            ("10.244.4.1", 1500), // outside the slice
-            ("10.244.3.0", 1500), // the network address
-            ("10.244.3.1", 0),    // zero mtu
+            ("10.244.4.1", 1500),   // outside the slice
+            ("10.244.3.0", 1500),   // the network address
+            ("10.244.3.255", 1500), // the broadcast address
+            ("10.244.3.1", 0),      // zero mtu
         ] {
             let err = rt
                 .ensure_bridge(slice, gateway.parse().unwrap(), mtu)
@@ -1862,6 +1900,89 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
         assert!(rt.list().is_empty());
         assert!(!state_dir.join("ghost.side").exists());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// Plant a live adopted record (this test process) for `pod` with
+    /// the given network mode / Pod IP, then open the runtime on it.
+    fn runtime_with_live_pod_container(
+        name: &str,
+        network: Network,
+        pod_ip: Option<&str>,
+    ) -> (Runtime, PathBuf) {
+        let state_dir = adoption_state_dir(name);
+        let own_pid = std::process::id() as i32;
+        let (_, own_start) = proc_identity(own_pid).unwrap();
+        let mut record = sample_record(own_pid, own_start);
+        record.spec.pod = Some("p".into());
+        record.spec.network = network;
+        record.pod_ip = pod_ip.map(|ip| ip.parse().unwrap());
+        plant_record(&state_dir, "p.main", &record);
+        (Runtime::new(&state_dir).unwrap(), state_dir)
+    }
+
+    fn pod_spec(network: Network) -> Spec {
+        let mut spec = sample_record(2, 1).spec;
+        spec.pod = Some("p".into());
+        spec.network = network;
+        spec
+    }
+
+    /// Joining a live host-network sibling must fail visibly instead of
+    /// silently running on host networking under a Join spec; the same
+    /// holds when the joiner's Pod does not match the sibling's
+    /// effective Pod (here: joiner declares no Pod).
+    #[test]
+    fn join_into_host_network_sibling_fails_visibly() {
+        let (mut rt, state_dir) = runtime_with_live_pod_container("join-host", Network::Host, None);
+        let join = || Network::Join {
+            sibling_id: "p.main".into(),
+        };
+        let err = rt.start("p.side", &pod_spec(join())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert!(err.to_string().contains("host networking"), "{err}");
+        let mut no_pod = pod_spec(join());
+        no_pod.pod = None;
+        let err = rt.start("p.side", &no_pod).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert!(!state_dir.join("p.side").exists());
+        // Defuse: the planted record points at this test process, and
+        // Runtime::drop would SIGKILL adopted live containers.
+        rt.containers.clear();
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// One network per Pod: New beside a live same-Pod Host container
+    /// and Host beside a live same-Pod netns container are both
+    /// refused, instead of splitting the Pod across two networks.
+    #[test]
+    fn new_or_host_beside_live_same_pod_container_is_refused() {
+        let new = || Network::New {
+            ip: "10.244.3.2".parse().unwrap(),
+            gateway: "10.244.3.1".parse().unwrap(),
+            mtu: 1500,
+        };
+        let (mut rt, state_dir) =
+            runtime_with_live_pod_container("new-beside-host", Network::Host, None);
+        let err = rt.start("p.side", &pod_spec(new())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!state_dir.join("p.side").exists());
+        // Defuse: the planted record points at this test process, and
+        // Runtime::drop would SIGKILL adopted live containers.
+        rt.containers.clear();
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        let (mut rt, state_dir) =
+            runtime_with_live_pod_container("host-beside-new", new(), Some("10.244.3.2"));
+        let err = rt.start("p.side", &pod_spec(Network::Host)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!state_dir.join("p.side").exists());
+        // Defuse: the planted record points at this test process, and
+        // Runtime::drop would SIGKILL adopted live containers.
+        rt.containers.clear();
         drop(rt);
         let _ = std::fs::remove_dir_all(&state_dir);
     }

@@ -90,6 +90,11 @@ impl Ipv4Net {
         Ipv4Addr::from(u32::from(self.addr) & self.mask())
     }
 
+    /// The broadcast (last) address of the range.
+    pub fn broadcast(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.network()) | !self.mask())
+    }
+
     pub fn contains(&self, addr: Ipv4Addr) -> bool {
         u32::from(addr) & self.mask() == u32::from(self.network())
     }
@@ -246,6 +251,10 @@ mod tests {
         // Host bits in the address are masked off.
         let host = Ipv4Net::new("10.244.3.7".parse().unwrap(), 24).unwrap();
         assert_eq!(host.network(), slice.network());
+        assert_eq!(
+            slice.broadcast(),
+            "10.244.3.255".parse::<Ipv4Addr>().unwrap()
+        );
         assert_eq!(host.to_string(), "10.244.3.0/24");
         let inside = Ipv4Net::new("10.244.3.128".parse().unwrap(), 25).unwrap();
         let beside = Ipv4Net::new("10.244.4.0".parse().unwrap(), 24).unwrap();

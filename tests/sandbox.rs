@@ -742,6 +742,17 @@ fn pod_netns_veth_bridge_end_to_end() {
     assert!(err.to_string().contains("fleetr0"), "{err}");
     assert!(rt.list().is_empty());
     if let Err(e) = rt.ensure_bridge(slice, gateway, 1500) {
+        // Skip only where bridge creation is impossible here (no
+        // CONFIG_BRIDGE -> Unsupported, no CAP_NET_ADMIN ->
+        // PermissionDenied). Any other error is a real regression on a
+        // bridge-capable node and must fail, not skip green.
+        assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ),
+            "ensure_bridge failed for a reason other than missing bridge support: {e}"
+        );
         eprintln!("skipping pod networking test: ensure_bridge not permitted here: {e}");
         return;
     }
