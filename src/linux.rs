@@ -4,11 +4,16 @@
 //! crate root stays portable (fleetr-runtime#13).
 
 use crate::cgroup;
-use crate::{valid_id, Info, Layout, Limits, RootfsMode, Spec, State};
+use crate::netlink;
+use crate::{
+    host_veth_name, peer_veth_name, valid_id, Info, Ipv4Net, Layout, Limits, Network, RootfsMode,
+    Spec, State, BRIDGE_NAME,
+};
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
 use std::io::{self, Read};
+use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -42,6 +47,11 @@ struct Container {
     /// and stop poll identity-checked liveness instead of reaping.
     adopted: bool,
     spec: Spec,
+    /// The Pod's IP (docs/networking.md): from `Network::New`, copied
+    /// from the sibling for `Network::Join`, `None` for host networking
+    /// and legacy records. Persisted in the record; the agent's IPAM
+    /// (fleetr-runtime#29) reads the allocated set from these.
+    pod_ip: Option<Ipv4Addr>,
     cgroup: cgroup::Plan,
     dir: PathBuf,
     /// Set once the process has been reaped (or, for adopted containers,
@@ -54,10 +64,19 @@ struct Container {
 const RECORD_FILE: &str = "record.json";
 
 /// What [`Runtime::new`] needs to re-adopt a container after a restart.
+#[derive(Clone)]
 struct Record {
     pid: i32,
     start_time: u64,
     spec: Spec,
+    pod_ip: Option<Ipv4Addr>,
+}
+
+/// The Pod a container is grouped under for netns/veth cleanup: the
+/// explicit `Spec::pod` when the agent filled it in, else the container
+/// id (legacy/standalone containers are their own Pod of one).
+fn effective_pod<'a>(id: &'a str, spec: &'a Spec) -> &'a str {
+    spec.pod.as_deref().unwrap_or(id)
 }
 
 /// Parse `/proc/<pid>/stat`: the process state letter (field 3) and start
@@ -92,9 +111,24 @@ fn encode_record(record: &Record) -> Vec<u8> {
         // Non-UTF-8 paths round-trip as a byte array.
         None => serde_json::json!(record.spec.rootfs.as_os_str().as_bytes()),
     };
+    let network = match &record.spec.network {
+        Network::Host => serde_json::json!({"mode": "host"}),
+        Network::New { ip, gateway, mtu } => serde_json::json!({
+            "mode": "new", "ip": ip.to_string(),
+            "gateway": gateway.to_string(), "mtu": mtu,
+        }),
+        Network::Join { sibling_id } => {
+            serde_json::json!({"mode": "join", "sibling_id": sibling_id})
+        }
+    };
     serde_json::to_vec(&serde_json::json!({
         "pid": record.pid,
         "start_time": record.start_time,
+        // Pod grouping beside pid/start_time/spec (docs/networking.md):
+        // explicit fields, never parsed out of the container id.
+        "pod": record.spec.pod,
+        "container": record.spec.container,
+        "pod_ip": record.pod_ip.map(|ip| ip.to_string()),
         "spec": {
             "rootfs": rootfs,
             "args": record.spec.args,
@@ -105,6 +139,7 @@ fn encode_record(record: &Record) -> Vec<u8> {
                 "memory_bytes": record.spec.limits.memory_bytes,
                 "pids_max": record.spec.limits.pids_max,
             },
+            "network": network,
         },
     }))
     .expect("record is plain JSON data")
@@ -169,9 +204,57 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
         serde_json::Value::String(s) => PathBuf::from(s),
         _ => return Err(bad("spec.working_dir")),
     };
+    // Records written before networking existed have no network/grouping
+    // fields: legacy host-network containers, grouped by id.
+    let opt_string = |v: &serde_json::Value| -> io::Result<Option<String>> {
+        match v {
+            serde_json::Value::Null => Ok(None),
+            serde_json::Value::String(s) => Ok(Some(s.clone())),
+            _ => Err(bad("pod/container")),
+        }
+    };
+    let pod = opt_string(&v["pod"])?;
+    let container = opt_string(&v["container"])?;
+    let pod_ip = match &v["pod_ip"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.parse::<Ipv4Addr>().map_err(|_| bad("pod_ip"))?),
+        _ => return Err(bad("pod_ip")),
+    };
+    let network = match &spec["network"] {
+        serde_json::Value::Null => Network::Host,
+        net => {
+            let ip = |name: &str| -> io::Result<Ipv4Addr> {
+                net[name]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| bad("spec.network"))
+            };
+            match net["mode"].as_str() {
+                Some("host") => Network::Host,
+                Some("new") => Network::New {
+                    ip: ip("ip")?,
+                    gateway: ip("gateway")?,
+                    mtu: net["mtu"]
+                        .as_u64()
+                        .and_then(|m| u32::try_from(m).ok())
+                        .filter(|m| *m > 0)
+                        .ok_or_else(|| bad("spec.network.mtu"))?,
+                },
+                Some("join") => Network::Join {
+                    sibling_id: net["sibling_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| bad("spec.network.sibling_id"))?
+                        .to_string(),
+                },
+                _ => return Err(bad("spec.network.mode")),
+            }
+        }
+    };
     Ok(Record {
         pid,
         start_time,
+        pod_ip,
         spec: Spec {
             rootfs,
             args,
@@ -182,6 +265,9 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
                 memory_bytes: limit("memory_bytes")?,
                 pids_max: limit("pids_max")?,
             },
+            network,
+            pod,
+            container,
         },
     })
 }
@@ -242,11 +328,35 @@ fn adopt(state_dir: &Path, layout: &Layout) -> BTreeMap<String, Container> {
                 start_time: record.start_time,
                 adopted: true,
                 cgroup: layout.plan(CGROUP_PARENT, &id, record.spec.limits),
+                pod_ip: record.pod_ip,
                 spec: record.spec,
                 dir,
                 reaped: if alive { None } else { Some(State::Exited(-1)) },
             },
         );
+    }
+    // Reclaim the host veth of a Pod whose last recorded container is
+    // dead (docs/networking.md, agent crash): the pair normally dies
+    // with the netns, but a netns held open by a stray fd would keep
+    // the host end (and the bridge port) alive. The record itself
+    // stays, listed exited, until `stop` — only the veth is reclaimed.
+    let dead_last_pods: Vec<String> = containers
+        .iter()
+        .filter(|(_, c)| c.reaped.is_some() && c.pod_ip.is_some())
+        .map(|(id, c)| effective_pod(id, &c.spec).to_string())
+        .filter(|pod| {
+            containers
+                .iter()
+                .all(|(id, c)| effective_pod(id, &c.spec) != pod || c.reaped.is_some())
+        })
+        .collect();
+    for pod in dead_last_pods {
+        let name = host_veth_name(&pod);
+        if let Err(e) = netlink::delete_link(&name) {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("fleetr-runtime: reclaiming veth {name} of dead Pod {pod:?}: {e}");
+            }
+        }
     }
     containers
 }
@@ -419,6 +529,141 @@ fn overlay_mount_works(state_dir: &Path) -> bool {
     waited && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }
 
+/// Why `slice` must not be used on this host, if it overlaps an address
+/// or a non-default main-table route that is not fleetr's own bridge
+/// (docs/networking.md, overlap with the host). Pure over the netlink
+/// dumps so it is unit-tested without privileges. `bridge_index` is the
+/// existing [`BRIDGE_NAME`] index, if any: its addresses and routes are
+/// the slice itself and never count as overlap.
+fn slice_overlap(
+    slice: Ipv4Net,
+    bridge_index: Option<u32>,
+    addrs: &[netlink::AddrInfo],
+    routes: &[netlink::RouteInfo],
+) -> Option<String> {
+    for a in addrs {
+        if Some(a.ifindex) == bridge_index {
+            continue;
+        }
+        if let Some(net) = Ipv4Net::new(a.addr, a.prefix_len) {
+            if slice.overlaps(&net) {
+                return Some(format!(
+                    "Pod slice {slice} overlaps host address {}/{} on interface {}",
+                    a.addr, a.prefix_len, a.ifindex
+                ));
+            }
+        }
+    }
+    for r in routes {
+        // Main table only; the default route overlaps everything by
+        // design and never counts.
+        if r.table != 254 || r.prefix_len == 0 || r.oif == bridge_index {
+            continue;
+        }
+        if let Some(net) = Ipv4Net::new(r.dst, r.prefix_len) {
+            if slice.overlaps(&net) {
+                return Some(format!(
+                    "Pod slice {slice} overlaps host route {net} (interface {:?});                      pick a different --pod-cidr",
+                    r.oif
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Configure the Pod side of a fresh netns from inside it: rename the
+/// peer veth to `eth0`, assign `ip/24`, bring up `lo` and `eth0`, and
+/// install the default route via `gateway` (docs/networking.md,
+/// Ordering; the /24 is the design's Node slice size). Runs on a
+/// throwaway thread because `setns` is per-thread: the thread enters
+/// the child's netns, configures it over netlink, and exits, leaving
+/// this process's netns untouched.
+fn configure_pod_netns(
+    pid: i32,
+    peer: &str,
+    ip: Ipv4Addr,
+    gateway: Ipv4Addr,
+    mtu: u32,
+) -> io::Result<()> {
+    let peer = peer.to_string();
+    std::thread::spawn(move || -> io::Result<()> {
+        let path = format!("/proc/{pid}/ns/net");
+        let fd = std::fs::File::open(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("open {path}: {e}")))?;
+        // SAFETY: syscall boundary; `fd` is the child's netns handle and
+        // this thread exists only to configure that netns.
+        if unsafe { libc::setns(fd.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(io::Error::new(
+                io::Error::last_os_error().kind(),
+                format!(
+                    "setns into Pod netns (pid {pid}): {}",
+                    io::Error::last_os_error()
+                ),
+            ));
+        }
+        netlink::rename_link(&peer, "eth0")?;
+        netlink::set_mtu("eth0", mtu)?;
+        // The design assigns ip/24: the Node slice is a /24 and the
+        // gateway is its .1 (docs/networking.md, Addressing/Ordering).
+        netlink::add_addr("eth0", ip, 24)?;
+        netlink::set_link_up("lo")?;
+        netlink::set_link_up("eth0")?;
+        netlink::add_default_route("eth0", gateway)
+    })
+    .join()
+    .map_err(|_| io::Error::other("Pod netns configuration thread panicked"))?
+}
+
+/// Create the veth pair for a [`Network::New`] start and wire it up:
+/// host end (deterministic per-Pod name) attached to [`BRIDGE_NAME`]
+/// and up, peer moved into the child's netns and configured there.
+/// The bridge must already exist (the agent ensures it before starting
+/// Pods, fleetr-runtime#29); a missing bridge fails the start visibly,
+/// never a silent host-network fallback. On failure the host veth is
+/// deleted again so a failed start leaks nothing.
+fn setup_pod_network(
+    pid: i32,
+    pod: &str,
+    ip: Ipv4Addr,
+    gateway: Ipv4Addr,
+    mtu: u32,
+) -> io::Result<()> {
+    let bridge = netlink::list_links()?
+        .into_iter()
+        .find(|l| l.name == BRIDGE_NAME)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("bridge {BRIDGE_NAME} does not exist; ensure_bridge must run before starting Pods"),
+            )
+        })?;
+    let host = host_veth_name(pod);
+    let peer = peer_veth_name(pod);
+    netlink::create_veth(&host, &peer)?;
+    let wired = (|| -> io::Result<()> {
+        netlink::set_mtu(&host, mtu)?;
+        netlink::set_master(&host, bridge.index)?;
+        netlink::set_link_up(&host)?;
+        netlink::move_to_netns(&peer, pid)?;
+        configure_pod_netns(pid, &peer, ip, gateway, mtu)
+    })();
+    if let Err(e) = wired {
+        let _ = netlink::delete_link(&host);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Delete a Pod's host veth; already-gone is success (the pair dies
+/// with the netns when its last process exits).
+fn delete_pod_veth(pod: &str) -> io::Result<()> {
+    match netlink::delete_link(&host_veth_name(pod)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 impl Runtime {
     /// A runtime keeping per-container files under `state_dir`. Detects the
     /// cgroup layout and whether overlayfs can actually be used with
@@ -452,6 +697,88 @@ impl Runtime {
         })
     }
 
+    /// Create the [`BRIDGE_NAME`] bridge if needed, give it the slice
+    /// gateway address, and bring it up (docs/networking.md). Idempotent:
+    /// safe on every agent start and reconcile tick. Also re-attaches
+    /// the host veths of live recorded Pods if an external actor
+    /// deleted and recreated the bridge under them. The bridge is never
+    /// deleted here. Refuses (creating nothing) when `slice` overlaps a
+    /// host address or non-default route outside the bridge itself.
+    pub fn ensure_bridge(&self, slice: Ipv4Net, gateway: Ipv4Addr, mtu: u32) -> io::Result<()> {
+        if mtu == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mtu must be non-zero",
+            ));
+        }
+        if slice.prefix_len > 30 || !slice.contains(gateway) || gateway == slice.network() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("gateway {gateway} is not a usable address in slice {slice}"),
+            ));
+        }
+        let links = netlink::list_links()?;
+        let bridge = links.iter().find(|l| l.name == BRIDGE_NAME);
+        if let Some(b) = bridge {
+            if b.kind.as_deref() != Some("bridge") {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{BRIDGE_NAME} exists but is a {:?}, not a bridge", b.kind),
+                ));
+            }
+        }
+        if let Some(why) = slice_overlap(
+            slice,
+            bridge.map(|b| b.index),
+            &netlink::list_addrs()?,
+            &netlink::list_routes()?,
+        ) {
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, why));
+        }
+        if bridge.is_none() {
+            match netlink::create_bridge(BRIDGE_NAME) {
+                Ok(()) => {}
+                // Lost a race with another ensure: the bridge exists now.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        netlink::set_mtu(BRIDGE_NAME, mtu)?;
+        match netlink::add_addr(BRIDGE_NAME, gateway, slice.prefix_len) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        netlink::set_link_up(BRIDGE_NAME)?;
+        // Re-attach live Pods' host veths to the (possibly recreated)
+        // bridge. A missing veth is not recreated here: its peer config
+        // belongs to the start path, and a live netns without its veth
+        // is an operator-visible breakage, logged rather than hidden.
+        let bridge_index = netlink::list_links()?
+            .into_iter()
+            .find(|l| l.name == BRIDGE_NAME)
+            .map(|l| l.index);
+        for (id, c) in &self.containers {
+            if c.pod_ip.is_none() || container_state(c) != State::Running {
+                continue;
+            }
+            let name = host_veth_name(effective_pod(id, &c.spec));
+            match netlink::list_links()?.into_iter().find(|l| l.name == name) {
+                Some(link) if link.master != bridge_index => {
+                    if let Some(master) = bridge_index {
+                        netlink::set_master(&name, master)?;
+                        netlink::set_link_up(&name)?;
+                    }
+                }
+                Some(_) => {}
+                None => eprintln!(
+                    "fleetr-runtime: live container {id:?} has no host veth {name};                      its Pod network is broken until it restarts"
+                ),
+            }
+        }
+        Ok(())
+    }
+
     /// Start container `id`. Fails with `AlreadyExists` if `id` is present,
     /// even when it has exited; [`Runtime::stop`] removes it.
     pub fn start(&mut self, id: &str, spec: &Spec) -> io::Result<()> {
@@ -476,6 +803,67 @@ impl Runtime {
                 ),
             ));
         }
+        // Network mode validation and sibling resolution, before anything
+        // is created: a Join needs a live sibling (never a Host fallback),
+        // and a New must not duplicate a live Pod netns/IP (the agent
+        // picks Join whenever a sibling is live, docs/networking.md).
+        let pod = effective_pod(id, spec).to_string();
+        let (sibling_pid, pod_ip) = match &spec.network {
+            Network::Host => (None, None),
+            Network::New { ip, gateway, mtu } => {
+                if *mtu == 0 || ip.is_unspecified() || gateway.is_unspecified() || ip == gateway {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("bad Pod network: ip {ip}, gateway {gateway}, mtu {mtu}"),
+                    ));
+                }
+                if self.containers.iter().any(|(other_id, c)| {
+                    other_id != id
+                        && effective_pod(other_id, &c.spec) == pod
+                        && c.pod_ip.is_some()
+                        && container_state(c) == State::Running
+                }) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "Pod {pod:?} already has a live container; join its netns instead of creating a second one"
+                        ),
+                    ));
+                }
+                (None, Some(*ip))
+            }
+            Network::Join { sibling_id } => {
+                if sibling_id == id {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a container cannot join its own netns",
+                    ));
+                }
+                let sibling = self.containers.get(sibling_id).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("sibling container {sibling_id:?} to join is not registered"),
+                    )
+                })?;
+                if container_state(sibling) != State::Running {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("sibling container {sibling_id:?} is not running; cannot join its netns"),
+                    ));
+                }
+                if let (Some(mine), Some(theirs)) = (&spec.pod, &sibling.spec.pod) {
+                    if mine != theirs {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "sibling {sibling_id:?} belongs to Pod {theirs:?}, not {mine:?}"
+                            ),
+                        ));
+                    }
+                }
+                (Some(sibling.pid), sibling.pod_ip)
+            }
+        };
         // The proc mount target is resolved on the host side before pivot_root,
         // so a symlinked /proc in the image would escape the container root.
         if std::fs::symlink_metadata(spec.rootfs.join("proc"))
@@ -562,16 +950,22 @@ impl Runtime {
                 .iter()
                 .map(|(k, v)| cstr(format!("{k}={v}")))
                 .collect::<io::Result<_>>()?,
+            netns_path: sibling_pid
+                .map(|pid| cstr(format!("/proc/{pid}/ns/net")))
+                .transpose()?,
         };
         let argv = nul_terminated(&args.argv);
         let envp = nul_terminated(&args.envp);
         let mut child = (args, argv, envp);
         let mut stack = vec![0u8; STACK_SIZE];
-        let flags = libc::CLONE_NEWPID
+        let mut flags = libc::CLONE_NEWPID
             | libc::CLONE_NEWNS
             | libc::CLONE_NEWUTS
             | libc::CLONE_NEWIPC
             | libc::SIGCHLD;
+        if matches!(spec.network, Network::New { .. }) {
+            flags |= libc::CLONE_NEWNET;
+        }
         let guard = clone_lock();
         // SAFETY: syscall boundary. The child gets a copy of this address space
         // (no CLONE_VM), so `stack` and `child` stay valid in it; the stack grows
@@ -593,6 +987,18 @@ impl Runtime {
         drop((sync_r, err_w));
 
         let cg = self.layout.plan(CGROUP_PARENT, id, spec.limits);
+        // Wire the Pod network while the child is still blocked on the
+        // sync pipe: veth pair, bridge attach, eth0/lo/route inside the
+        // netns, then the record, then release — the workload never
+        // observes a half-configured network (docs/networking.md).
+        if let Network::New { ip, gateway, mtu } = spec.network {
+            if let Err(e) = setup_pod_network(pid, &pod, ip, gateway, mtu) {
+                kill_and_reap(pid);
+                let dir = self.state_dir.join(id);
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        }
         // Persist the record before releasing the child: it is still
         // blocked on the sync pipe, so no crash window leaves a running
         // container without a record (a crash before this point closes
@@ -602,6 +1008,7 @@ impl Runtime {
             pid,
             start_time: start_time.unwrap_or(0),
             adopted: false,
+            pod_ip,
             spec: spec.clone(),
             cgroup: cg,
             dir,
@@ -616,11 +1023,15 @@ impl Runtime {
                         pid,
                         start_time,
                         spec: spec.clone(),
+                        pod_ip,
                     },
                 )
             });
         if let Err(e) = recorded {
             kill_and_reap(pid);
+            if matches!(spec.network, Network::New { .. }) {
+                let _ = delete_pod_veth(&pod);
+            }
             let _ = cleanup(&c);
             return Err(e);
         }
@@ -629,6 +1040,9 @@ impl Runtime {
             // The child is blocked waiting for the sync byte: do not wait for
             // its report, kill it first.
             kill_and_reap(pid);
+            if matches!(spec.network, Network::New { .. }) {
+                let _ = delete_pod_veth(&pod);
+            }
             let _ = cleanup(&c);
             return Err(e);
         }
@@ -650,6 +1064,9 @@ impl Runtime {
         };
         if let Some(e) = failure {
             kill_and_reap(pid);
+            if matches!(spec.network, Network::New { .. }) {
+                let _ = delete_pod_veth(&pod);
+            }
             let _ = cleanup(&c);
             return Err(e);
         }
@@ -664,6 +1081,17 @@ impl Runtime {
     /// registered (as exited) and the error is returned, so the caller can call
     /// `stop` again to retry the cleanup.
     pub fn stop(&mut self, id: &str, grace: Duration) -> io::Result<()> {
+        // The host veth belongs to the Pod netns: it is deleted only
+        // when this is the Pod's last remaining container, never while
+        // a sibling still holds the netns and address
+        // (docs/networking.md, Cleanup on Pod deletion).
+        let last_pod_veth = self.containers.get(id).and_then(|c| {
+            let pod = effective_pod(id, &c.spec);
+            let last = self.containers.iter().all(|(other_id, other)| {
+                other_id == id || effective_pod(other_id, &other.spec) != pod
+            });
+            (last && c.pod_ip.is_some()).then(|| pod.to_string())
+        });
         let c = self
             .containers
             .get_mut(id)
@@ -679,6 +1107,13 @@ impl Runtime {
                 std::thread::sleep(Duration::from_millis(10));
             }
             c.reaped = Some(kill_and_reap(c.pid));
+        }
+        // Explicit even though destroying the netns removes the pair:
+        // adopted containers are not our children and their netns death
+        // is observed, not caused. A failure keeps the container
+        // registered (exited) so `stop` can be retried, like cleanup.
+        if let Some(pod) = &last_pod_veth {
+            delete_pod_veth(pod)?;
         }
         cleanup(c)?;
         self.containers.remove(id);
@@ -723,7 +1158,13 @@ impl Runtime {
 impl Drop for Runtime {
     /// Never leak sandboxes: kill whatever is still registered.
     fn drop(&mut self) {
-        for c in std::mem::take(&mut self.containers).into_values() {
+        let containers = std::mem::take(&mut self.containers);
+        let pod_veths: Vec<String> = containers
+            .iter()
+            .filter(|(_, c)| c.pod_ip.is_some())
+            .map(|(id, c)| effective_pod(id, &c.spec).to_string())
+            .collect();
+        for c in containers.into_values() {
             if c.reaped.is_none() && c.adopted {
                 // Not our child: signal only while the identity still
                 // matches, then poll briefly instead of reaping.
@@ -736,6 +1177,11 @@ impl Drop for Runtime {
                 kill_and_reap(c.pid);
             }
             let _ = cleanup(&c);
+        }
+        // Every container above is dead or proven gone; reclaim the
+        // Pods' host veths best-effort, like the rest of Drop.
+        for pod in pod_veths {
+            let _ = delete_pod_veth(&pod);
         }
     }
 }
@@ -853,8 +1299,9 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Child setup steps, reported back on failure.
-const STEPS: [&str; 11] = [
+const STEPS: [&str; 12] = [
     "wait for cgroup join",
+    "setns into sibling netns",
     "stdio",
     "unshare cgroup ns",
     "sethostname",
@@ -909,6 +1356,8 @@ struct ChildArgs {
     put_old: CString,
     proc_dir: CString,
     working_dir: CString,
+    /// `/proc/<sibling_pid>/ns/net` for `Network::Join`, else `None`.
+    netns_path: Option<CString>,
     exe: CString,
     argv: Vec<CString>,
     envp: Vec<CString>,
@@ -949,15 +1398,24 @@ extern "C" fn child_main(data: *mut libc::c_void) -> libc::c_int {
         if libc::read(a.sync_r, b.as_mut_ptr().cast(), 1) != 1 {
             return fail(0);
         }
+        // Join: enter the sibling's netns early, before pivot_root, and
+        // never reconfigure it (docs/networking.md, Boundaries).
+        if let Some(netns) = &a.netns_path {
+            let fd = libc::open(netns.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if fd < 0 || libc::setns(fd, libc::CLONE_NEWNET) != 0 {
+                return fail(1);
+            }
+            libc::close(fd);
+        }
         if libc::dup2(a.null, 0) < 0 || libc::dup2(a.log, 1) < 0 || libc::dup2(a.log, 2) < 0 {
-            return fail(1);
+            return fail(2);
         }
         // After the cgroup join, so the container sees its own group as root.
         if libc::unshare(libc::CLONE_NEWCGROUP) != 0 {
-            return fail(2);
+            return fail(3);
         }
         if libc::sethostname(a.hostname.as_ptr().cast(), a.hostname.len()) != 0 {
-            return fail(3);
+            return fail(4);
         }
         // Nothing mounted below may propagate to the host.
         let root = c"/".as_ptr();
@@ -969,7 +1427,7 @@ extern "C" fn child_main(data: *mut libc::c_void) -> libc::c_int {
             std::ptr::null(),
         ) != 0
         {
-            return fail(4);
+            return fail(5);
         }
         let rc = match &a.overlay_opts {
             Some(opts) => libc::mount(
@@ -989,11 +1447,11 @@ extern "C" fn child_main(data: *mut libc::c_void) -> libc::c_int {
             ),
         };
         if rc != 0 {
-            return fail(5);
+            return fail(6);
         }
         for dir in [&a.put_old, &a.proc_dir] {
             if libc::mkdir(dir.as_ptr(), 0o755) != 0 && *libc::__errno_location() != libc::EEXIST {
-                return fail(6);
+                return fail(7);
             }
         }
         // Mount proc into the new root before pivoting: once the old root is
@@ -1008,21 +1466,21 @@ extern "C" fn child_main(data: *mut libc::c_void) -> libc::c_int {
             std::ptr::null(),
         ) != 0
         {
-            return fail(7);
+            return fail(8);
         }
         if libc::syscall(libc::SYS_pivot_root, a.merged.as_ptr(), a.put_old.as_ptr()) != 0
             || libc::chdir(root) != 0
             || libc::umount2(c"/.fleetr-old".as_ptr(), libc::MNT_DETACH) != 0
             || libc::rmdir(c"/.fleetr-old".as_ptr()) != 0
         {
-            return fail(8);
+            return fail(9);
         }
         // The image config's WorkingDir, resolved inside the new root.
         if libc::chdir(a.working_dir.as_ptr()) != 0 {
-            return fail(10);
+            return fail(11);
         }
         libc::execve(a.exe.as_ptr(), argv.as_ptr(), envp.as_ptr());
-        fail(9)
+        fail(10)
     }
 }
 
@@ -1040,9 +1498,10 @@ mod tests {
             r[1..].copy_from_slice(&libc::EPERM.to_ne_bytes());
             decode_child_error(&r, Path::new("/state"), RootfsMode::Overlay).to_string()
         };
-        assert!(msg(7).contains("mount /proc"), "{}", msg(7));
-        assert!(msg(8).contains("pivot_root"), "{}", msg(8));
-        assert!(msg(9).contains("execve"), "{}", msg(9));
+        assert!(msg(1).contains("setns"), "{}", msg(1));
+        assert!(msg(8).contains("mount /proc"), "{}", msg(8));
+        assert!(msg(9).contains("pivot_root"), "{}", msg(9));
+        assert!(msg(10).contains("execve"), "{}", msg(10));
         let pos = |n: &str| STEPS.iter().position(|s| *s == n).unwrap();
         assert!(pos("mount /proc") < pos("pivot_root"));
     }
@@ -1149,6 +1608,7 @@ mod tests {
         Record {
             pid,
             start_time,
+            pod_ip: None,
             spec: Spec {
                 rootfs: PathBuf::from("/images/app"),
                 args: vec!["/w".into(), "sleep".into()],
@@ -1159,6 +1619,9 @@ mod tests {
                     memory_bytes: 64 << 20,
                     pids_max: 16,
                 },
+                network: Network::Host,
+                pod: None,
+                container: None,
             },
         }
     }
@@ -1176,6 +1639,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(old.spec.working_dir, PathBuf::new());
+        // Pre-networking records are legacy host-network containers:
+        // no grouping fields, no Pod IP.
+        assert_eq!(old.spec.network, Network::Host);
+        assert_eq!(old.spec.pod, None);
+        assert_eq!(old.pod_ip, None);
+        // A networking record round-trips its mode and grouping fields.
+        let mut net = sample_record(4322, 98766);
+        net.pod_ip = Some("10.244.3.2".parse().unwrap());
+        net.spec.pod = Some("web-abc".into());
+        net.spec.container = Some("main".into());
+        net.spec.network = Network::New {
+            ip: "10.244.3.2".parse().unwrap(),
+            gateway: "10.244.3.1".parse().unwrap(),
+            mtu: 1500,
+        };
+        let decoded = decode_record(&encode_record(&net)).unwrap();
+        assert_eq!(decoded.spec, net.spec);
+        assert_eq!(decoded.pod_ip, net.pod_ip);
+        let mut join = net.clone();
+        join.spec.network = Network::Join {
+            sibling_id: "web-abc.main".into(),
+        };
+        let decoded = decode_record(&encode_record(&join)).unwrap();
+        assert_eq!(decoded.spec.network, join.spec.network);
+        // Corrupt network fields are rejected, never guessed.
+        for corrupt in [
+            &br#"{"pid":5,"start_time":1,"pod_ip":"999.1.1.1","spec":{"rootfs":"/r","args":["/w"],"env":{}}}"#[..],
+            br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"sideways"}}}"#,
+            br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"new","ip":"10.0.0.2","gateway":"10.0.0.1","mtu":0}}}"#,
+        ] {
+            assert_eq!(
+                decode_record(corrupt).map(|_| ()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{}",
+                String::from_utf8_lossy(corrupt)
+            );
+        }
         for corrupt in [
             &b"not json"[..],
             br#"{"pid":0,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{}}}"#,
@@ -1279,6 +1779,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
+    /// docs/networking.md overlap rule: the slice must not overlap a
+    /// host address or non-default main-table route, except fleetr0's
+    /// own (the slice itself) and the default route.
+    #[test]
+    fn slice_overlap_ignores_bridge_and_default_route() {
+        let slice = Ipv4Net::new("10.244.3.0".parse().unwrap(), 24).unwrap();
+        let addr = |ifindex: u32, ip: &str, prefix_len: u8| netlink::AddrInfo {
+            ifindex,
+            addr: ip.parse().unwrap(),
+            prefix_len,
+        };
+        let route = |dst: &str, prefix_len: u8, oif: Option<u32>, table: u8| netlink::RouteInfo {
+            dst: dst.parse().unwrap(),
+            prefix_len,
+            oif,
+            gateway: None,
+            table,
+        };
+        // Clean host: LAN address, default route, local-table entry.
+        assert_eq!(
+            slice_overlap(
+                slice,
+                Some(7),
+                &[addr(2, "192.168.1.10", 24), addr(7, "10.244.3.1", 24)],
+                &[
+                    route("0.0.0.0", 0, Some(2), 254),
+                    route("10.244.3.0", 24, Some(7), 254),
+                    route("10.244.3.1", 32, Some(7), 255),
+                ],
+            ),
+            None
+        );
+        // Host address inside the slice (no bridge yet).
+        assert!(slice_overlap(slice, None, &[addr(2, "10.244.3.10", 24)], &[]).is_some());
+        // A wider host route covering the slice.
+        assert!(slice_overlap(
+            slice,
+            Some(7),
+            &[],
+            &[route("10.244.0.0", 16, Some(2), 254)]
+        )
+        .is_some());
+        // An unrelated route does not block.
+        assert_eq!(
+            slice_overlap(slice, None, &[], &[route("192.168.0.0", 16, Some(2), 254)]),
+            None
+        );
+    }
+
+    #[test]
+    fn ensure_bridge_rejects_bad_gateway_before_touching_netlink() {
+        let state_dir = adoption_state_dir("bridge-validate");
+        let rt = Runtime::new(&state_dir).unwrap();
+        let slice = Ipv4Net::new("10.244.3.0".parse().unwrap(), 24).unwrap();
+        for (gateway, mtu) in [
+            ("10.244.4.1", 1500), // outside the slice
+            ("10.244.3.0", 1500), // the network address
+            ("10.244.3.1", 0),    // zero mtu
+        ] {
+            let err = rt
+                .ensure_bridge(slice, gateway.parse().unwrap(), mtu)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        }
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// A Join start with no live sibling fails visibly and registers
+    /// nothing — never a silent host-network fallback.
+    #[test]
+    fn join_without_live_sibling_fails_visibly() {
+        let state_dir = adoption_state_dir("join-missing");
+        let mut rt = Runtime::new(&state_dir).unwrap();
+        let mut spec = sample_record(2, 1).spec;
+        spec.network = Network::Join {
+            sibling_id: "ghost.main".into(),
+        };
+        spec.pod = Some("ghost".into());
+        let err = rt.start("ghost.side", &spec).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        assert!(rt.list().is_empty());
+        assert!(!state_dir.join("ghost.side").exists());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
     #[test]
     fn fs_type_reads_a_real_directory() {
         assert!(fs_type(&std::env::temp_dir()).is_some());
@@ -1290,7 +1877,7 @@ mod tests {
     #[test]
     fn overlay_mount_failure_names_the_state_dir() {
         let mut r = [0u8; 5];
-        r[0] = 5; // mount rootfs
+        r[0] = 6; // mount rootfs
         r[1..].copy_from_slice(&libc::EINVAL.to_ne_bytes());
         let e = decode_child_error(&r, Path::new("/var/lib/fleetr"), RootfsMode::Overlay);
         assert!(e.to_string().contains("/var/lib/fleetr"), "{e}");
