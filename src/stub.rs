@@ -7,6 +7,7 @@
 //! [`io::ErrorKind::Unsupported`], `stop` with [`io::ErrorKind::NotFound`],
 //! and `log_path`/`spec` return `None`. No panics, no `todo!()`.
 
+use crate::ipam;
 use crate::{unsupported_start_error, Info, Ipv4Net, Layout, RootfsMode, Spec};
 
 use std::collections::BTreeMap;
@@ -60,6 +61,12 @@ impl Runtime {
         Err(io::Error::new(io::ErrorKind::NotFound, id.to_string()))
     }
 
+    /// Always empty: the stub adopts no records, so no Pod IP is
+    /// allocated through it (fleetr-runtime#29).
+    pub fn record_allocations(&self) -> Result<Vec<ipam::RecordAllocation>, ipam::IpamError> {
+        Ok(Vec::new())
+    }
+
     /// Always empty.
     pub fn list(&self) -> Vec<Info> {
         Vec::new()
@@ -104,6 +111,7 @@ mod tests {
         assert!(dir.is_dir(), "state_dir is created");
         assert_eq!(rt.rootfs_mode, RootfsMode::Copy);
         assert!(rt.list().is_empty());
+        assert_eq!(rt.record_allocations().unwrap(), Vec::new());
         assert_eq!(rt.log_path("web"), None);
         assert_eq!(rt.spec("web"), None);
 

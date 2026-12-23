@@ -25,19 +25,23 @@
 //! the same state dir re-adopts those records, so containers survive an
 //! agent restart instead of being orphaned (fleetr-runtime#12).
 //!
-//! Networking (fleetr-runtime#28, design in fleetr `docs/networking.md`):
-//! a container's [`Spec::network`] is [`Network::Host`] (the historical
-//! behaviour, still the default until fleetr-runtime#29 flips the agent),
+//! Networking (fleetr-runtime#28/#29, design in fleetr
+//! `docs/networking.md`): a container's [`Spec::network`] is
+//! [`Network::Host`] (host networking, for `hostNetwork` Pods),
 //! [`Network::New`] (a fresh per-Pod netns with a veth to the
-//! [`BRIDGE_NAME`] bridge, loopback and `eth0` up, the Pod IP assigned,
-//! default route via the gateway), or [`Network::Join`] (share a live
-//! sibling container's netns: one netns per Pod). The bridge is created
-//! idempotently by `Runtime::ensure_bridge`; the runtime never deletes
-//! it. There is no silent fallback: if netns/veth/bridge setup fails, the
-//! start fails with that error.
+//! [`BRIDGE_NAME`] bridge, loopback and `eth0` up, the Pod IP assigned
+//! with the Node slice's prefix length, default route via the
+//! gateway), or [`Network::Join`] (share a live sibling container's
+//! netns: one netns per Pod). The bridge is created idempotently by
+//! `Runtime::ensure_bridge`; the runtime never deletes it. There is no
+//! silent fallback: if netns/veth/bridge setup fails, the start fails
+//! with that error. Pod IP allocation is agent-local and derived from
+//! the container records: see [`ipam`] and
+//! `Runtime::record_allocations`.
 
 pub mod cache;
 pub mod cgroup;
+pub mod ipam;
 pub mod oci;
 pub mod registry;
 
@@ -102,6 +106,42 @@ impl Ipv4Net {
     pub fn overlaps(&self, other: &Ipv4Net) -> bool {
         self.contains(other.network()) || other.contains(self.network())
     }
+
+    /// The slice gateway by convention: network + 1 (docs/networking.md,
+    /// Addressing). `None` when the prefix leaves no usable address
+    /// (`prefix_len > 30`).
+    pub fn gateway(&self) -> Option<Ipv4Addr> {
+        (self.prefix_len <= 30).then(|| Ipv4Addr::from(u32::from(self.network()) + 1))
+    }
+}
+
+impl std::str::FromStr for Ipv4Net {
+    type Err = String;
+
+    /// Parse `"10.244.3.0/24"`. Host bits are masked off, so the result
+    /// is always the network address and `to_string` round-trips.
+    /// Rejects a bad address, a missing or repeated `/`, and a prefix
+    /// length above 32.
+    fn from_str(s: &str) -> Result<Ipv4Net, String> {
+        let (addr, prefix) = s
+            .split_once('/')
+            .ok_or_else(|| format!("bad IPv4 CIDR {s:?}: missing '/'"))?;
+        let addr: Ipv4Addr = addr
+            .parse()
+            .map_err(|_| format!("bad IPv4 CIDR {s:?}: bad address"))?;
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("bad IPv4 CIDR {s:?}: bad prefix length"));
+        }
+        let prefix_len: u8 = prefix
+            .parse()
+            .map_err(|_| format!("bad IPv4 CIDR {s:?}: bad prefix length"))?;
+        let net = Ipv4Net::new(addr, prefix_len)
+            .ok_or_else(|| format!("bad IPv4 CIDR {s:?}: prefix length above 32"))?;
+        Ok(Ipv4Net {
+            addr: net.network(),
+            prefix_len,
+        })
+    }
 }
 
 impl std::fmt::Display for Ipv4Net {
@@ -113,18 +153,23 @@ impl std::fmt::Display for Ipv4Net {
 /// How a container joins the network (docs/networking.md, Boundaries).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Network {
-    /// Share the host network namespace (`hostNetwork` Pods, and every
-    /// Pod until fleetr-runtime#29 flips the agent default). No Pod IP.
+    /// Share the host network namespace (`hostNetwork` Pods). No Pod
+    /// IP. Still the [`Spec`] default: callers opt into a per-Pod
+    /// netns explicitly.
     #[default]
     Host,
     /// A fresh per-Pod netns: `CLONE_NEWNET`, a veth pair to
-    /// [`BRIDGE_NAME`], `ip` on `eth0`, loopback up, default route via
-    /// `gateway`. The agent allocates `ip` (fleetr-runtime#29); the
-    /// runtime does not allocate. The bridge must already exist
-    /// (`Runtime::ensure_bridge`); a missing bridge fails the start.
+    /// [`BRIDGE_NAME`], `ip`/`prefix_len` on `eth0`, loopback up,
+    /// default route via `gateway`. `prefix_len` is the Node slice's
+    /// mask, so `eth0` carries the slice prefix rather than a hardcoded
+    /// /24. The agent allocates `ip` (see [`ipam`]); the runtime does
+    /// not allocate, but refuses an `ip` another Pod already holds. The
+    /// bridge must already exist (`Runtime::ensure_bridge`); a missing
+    /// bridge fails the start.
     New {
         ip: Ipv4Addr,
         gateway: Ipv4Addr,
+        prefix_len: u8,
         mtu: u32,
     },
     /// Share the netns of the live sibling container `sibling_id` (same
@@ -180,8 +225,8 @@ pub struct Spec {
     /// Persisted in the container record so Pod grouping (shared netns,
     /// shared IP, last-container veth cleanup) survives an agent restart
     /// without parsing the container id, which is ambiguous when names
-    /// contain dots. The agent fills these in (fleetr-runtime#29);
-    /// `None` is a legacy/standalone container, grouped by its id.
+    /// contain dots. The agent fills these in; `None` is a
+    /// legacy/standalone container, grouped by its id.
     pub pod: Option<String>,
     pub container: Option<String>,
 }
@@ -201,6 +246,13 @@ pub struct Info {
     /// Host pid of the container's pid 1.
     pub pid: i32,
     pub state: State,
+    /// Pod grouping from the container's [`Spec`]: the Pod and the
+    /// container's name within it, `None` for legacy/standalone
+    /// containers.
+    pub pod: Option<String>,
+    pub container: Option<String>,
+    /// The Pod IP the container holds, `None` for host networking.
+    pub pod_ip: Option<Ipv4Addr>,
 }
 
 /// How the writable root is built.
@@ -266,6 +318,49 @@ mod tests {
         assert!(Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 33).is_none());
         let all = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).unwrap();
         assert!(all.contains("192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipv4net_from_str_round_trips_and_rejects_bad_cidrs() {
+        let slice: Ipv4Net = "10.244.3.0/24".parse().unwrap();
+        assert_eq!(slice.addr, "10.244.3.0".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(slice.prefix_len, 24);
+        assert_eq!(slice.to_string(), "10.244.3.0/24");
+        assert_eq!(slice.to_string().parse::<Ipv4Net>().unwrap(), slice);
+        // Host bits are masked off: a CIDR names the network.
+        assert_eq!(
+            "10.244.3.7/24".parse::<Ipv4Net>().unwrap(),
+            slice,
+            "host bits must not survive parsing"
+        );
+        assert_eq!("0.0.0.0/0".parse::<Ipv4Net>().unwrap().prefix_len, 0);
+        for bad in [
+            "10.244.3.0",      // missing slash
+            "10.244.3.0/",     // missing prefix
+            "/24",             // missing address
+            "999.244.3.0/24",  // bad address
+            "10.244.3.0/33",   // prefix above 32
+            "10.244.3.0/-1",   // negative prefix
+            "10.244.3.0/+24",  // signed prefix
+            "10.244.3.0/24/1", // repeated slash
+            "10.244.3.0 /24",  // whitespace
+            "10.244.3.0/ 24",
+            "",
+        ] {
+            assert!(bad.parse::<Ipv4Net>().is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn ipv4net_gateway_is_network_plus_one() {
+        let gw = |cidr: &str| cidr.parse::<Ipv4Net>().unwrap().gateway();
+        assert_eq!(gw("10.244.3.0/24"), Some("10.244.3.1".parse().unwrap()));
+        assert_eq!(gw("10.244.3.128/25"), Some("10.244.3.129".parse().unwrap()));
+        assert_eq!(gw("10.244.3.0/30"), Some("10.244.3.1".parse().unwrap()));
+        assert_eq!(gw("0.0.0.0/0"), Some("0.0.0.1".parse().unwrap()));
+        // No usable address at /31 and beyond.
+        assert_eq!(gw("10.244.3.0/31"), None);
+        assert_eq!(gw("10.244.3.2/32"), None);
     }
 
     #[test]
