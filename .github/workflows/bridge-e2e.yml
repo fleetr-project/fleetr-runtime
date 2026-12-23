@@ -1,0 +1,40 @@
+name: Bridge e2e (root)
+
+# fleetr-runtime#28 acceptance on a bridge-capable kernel: the dev VM
+# kernel has no CONFIG_BRIDGE, so pod_netns_veth_bridge_end_to_end only
+# skips there. ubuntu-latest runners are full VMs with sudo and are
+# expected to have CONFIG_BRIDGE (hypothesis, confirmed by the first
+# dispatched run; the kernel step below prints the actual setting), so
+# run the one test as root here instead of requiring a manual
+# Mac/Docker run. A skip is a failure: green-with-skip proves nothing.
+# Manual dispatch only until this proves stable.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bridge-e2e:
+    name: pod_netns_veth_bridge_end_to_end (root)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show kernel and bridge support
+        run: |
+          uname -r
+          grep -E '^CONFIG_BRIDGE=' "/boot/config-$(uname -r)" || true
+      - name: Build test binary
+        run: cargo test --test sandbox --no-run
+      - name: Run bridge e2e as root (skip = failure)
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" "HOME=$HOME" \
+            cargo test --test sandbox pod_netns_veth_bridge_end_to_end \
+              -- --exact --nocapture --test-threads=1 2>&1 | tee bridge-e2e.log
+          if grep -q 'skipping' bridge-e2e.log; then
+            echo '::error::test skipped on the runner; bridge path NOT verified'
+            exit 1
+          fi
+          grep -q 'pod_netns_veth_bridge_end_to_end.*ok' bridge-e2e.log
