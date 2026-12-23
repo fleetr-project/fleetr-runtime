@@ -30,7 +30,7 @@ jobs:
       - name: Run bridge e2e as root (skip = failure)
         run: |
           set -o pipefail
-          sudo env "PATH=$PATH" "HOME=$HOME" \
+          sudo env "PATH=$PATH" "HOME=$HOME" "FLEETR_REQUIRE_BRIDGE=1" \
             cargo test --test sandbox pod_netns_veth_bridge_end_to_end \
               -- --exact --nocapture --test-threads=1 2>&1 | tee bridge-e2e.log
           if grep -q 'skipping' bridge-e2e.log; then
