@@ -7,7 +7,7 @@
 //! skip with a message otherwise. The workload is a static binary compiled
 //! here with `rustc -C target-feature=+crt-static`, placed alone in a rootfs.
 
-use fleetr_runtime::{Limits, RootfsMode, Runtime, Spec, State};
+use fleetr_runtime::{host_veth_name, Ipv4Net, Limits, Network, RootfsMode, Runtime, Spec, State};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -25,6 +25,39 @@ fn main() {
         std::env::current_dir().unwrap().display());
     eprintln!("to-stderr");
     std::fs::write("/written", "x").unwrap();
+    if let Some(port) = arg.strip_prefix("listen:") {
+        let listener = std::net::TcpListener::bind(("0.0.0.0", port.parse::<u16>().unwrap()))
+            .unwrap_or_else(|e| panic!("bind {port}: {e}"));
+        println!("listening {port}");
+        use std::io::Write;
+        std::io::stdout().flush().unwrap();
+        for stream in listener.incoming() {
+            if let Ok(mut stream) = stream {
+                let _ = stream.write_all(b"hello\n");
+            }
+        }
+        return;
+    }
+    if let Some(target) = arg.strip_prefix("connect:") {
+        use std::io::Read;
+        match std::net::TcpStream::connect(target) {
+            Ok(mut stream) => {
+                let mut buf = String::new();
+                let _ = stream.read_to_string(&mut buf);
+                println!("connected {target} got={}", buf.trim());
+            }
+            Err(e) => println!("connect-failed {target} {e}"),
+        }
+        let dev = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
+        let ifaces: Vec<&str> = dev
+            .lines()
+            .skip(2)
+            .filter_map(|l| l.split(':').next())
+            .map(|n| n.trim())
+            .collect();
+        println!("ifaces={}", ifaces.join(","));
+        return;
+    }
     match arg.as_str() {
         "sleep" => loop { std::thread::sleep(std::time::Duration::from_secs(60)) },
         "exit3" => std::process::exit(3),
@@ -79,6 +112,9 @@ fn spec(rootfs: &Path, arg: &str) -> Spec {
         env: [("GREETING".to_string(), "hi".to_string())].into(),
         working_dir: PathBuf::new(),
         limits: Limits::default(),
+        network: Network::Host,
+        pod: None,
+        container: None,
     }
 }
 
@@ -295,7 +331,9 @@ fn uses_own_namespaces() {
             differs.push(ns);
         }
     }
-    // shortcut: host networking; revisit when the CNI-like network phase lands.
+    // The default Network::Host shares the host netns (fleetr-runtime#28
+    // adds per-Pod netns as an opt-in until fleetr-runtime#29 flips the
+    // agent); the netns test below pins the isolated mode.
     let net_same = link(&pid.to_string(), "net").unwrap() == link("self", "net").unwrap();
     rt.stop(&id, Duration::ZERO).unwrap();
     assert!(
@@ -414,7 +452,7 @@ const USERNS_CHILD: &str = "FLEETR_TEST_USERNS_CHILD";
 /// with a clean proc mounted, then in a non-init user namespace, so that the
 /// inherited `/proc` mount is locked, as in a nested sandbox. Returns the
 /// child's exit status and output.
-fn run_in_userns(test: &str, extra_setup: fn()) -> std::process::Output {
+fn run_in_userns(test: &str, extra_setup: fn(), netns: bool) -> std::process::Output {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", test, "--nocapture", "--test-threads=1"])
@@ -463,6 +501,12 @@ fn run_in_userns(test: &str, extra_setup: fn()) -> std::process::Output {
                     return Err(std::io::Error::last_os_error());
                 }
             }
+            // After the user namespace, so the new netns is owned by it
+            // and bridge/veth creation inside is permitted where the
+            // kernel supports it.
+            if netns {
+                check(libc::unshare(libc::CLONE_NEWNET))?;
+            }
             Ok(())
         });
     }
@@ -480,7 +524,11 @@ fn proc_mounts_in_nested_user_namespace() {
         if rootfs().is_none() {
             return;
         }
-        let out = run_in_userns("proc_mounts_in_nested_user_namespace", no_extra_setup);
+        let out = run_in_userns(
+            "proc_mounts_in_nested_user_namespace",
+            no_extra_setup,
+            false,
+        );
         assert!(
             out.status.success(),
             "stdout: {}\nstderr: {}",
@@ -525,7 +573,11 @@ fn masked_parent_proc_gives_a_clear_error() {
         if rootfs().is_none() {
             return;
         }
-        let out = run_in_userns("masked_parent_proc_gives_a_clear_error", mask_proc_file);
+        let out = run_in_userns(
+            "masked_parent_proc_gives_a_clear_error",
+            mask_proc_file,
+            false,
+        );
         assert!(
             out.status.success(),
             "stdout: {}\nstderr: {}",
@@ -622,4 +674,150 @@ fn working_dir_is_the_container_cwd_and_must_be_absolute() {
     let log = std::fs::read_to_string(rt.log_path(&id).unwrap()).unwrap();
     assert!(log.contains("cwd=/app"), "log: {log}");
     rt.stop(&id, Duration::ZERO).unwrap();
+}
+
+fn iface_exists(name: &str) -> bool {
+    std::fs::read_to_string("/proc/net/dev")
+        .map(|dev| {
+            dev.lines()
+                .skip(2)
+                .any(|l| l.split(':').next().map(str::trim) == Some(name))
+        })
+        .unwrap_or(false)
+}
+
+/// Poll a container log until it contains `needle`.
+fn wait_log(rt: &Runtime, id: &str, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = std::fs::read_to_string(rt.log_path(id).unwrap()).unwrap_or_default();
+        if log.contains(needle) {
+            return log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "log of {id} never contained {needle:?}: {log}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// fleetr-runtime#28 acceptance, run inside a fresh user+net namespace
+/// so the bridge and veths live in a throwaway netns: two Pods bind the
+/// same TCP port simultaneously, Pod A reaches Pod B by IP, a Join
+/// sibling shares Pod A's localhost and sees only lo+eth0, and stopping
+/// the Pods leaves no orphan host veth (the bridge stays). Skips with a
+/// stated reason where bridge creation is not permitted (e.g. a kernel
+/// without CONFIG_BRIDGE, as in the dev VM — see the PoC comment on the
+/// Issue); on a normal node kernel this is the root-Linux verification.
+#[test]
+fn pod_netns_veth_bridge_end_to_end() {
+    if std::env::var_os(USERNS_CHILD).is_none() {
+        if rootfs().is_none() {
+            return;
+        }
+        let out = run_in_userns("pod_netns_veth_bridge_end_to_end", no_extra_setup, true);
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let root = rootfs().expect("root inside the user namespace");
+    let (mut rt, _state) = runtime("podnet");
+    let slice = Ipv4Net::new("10.244.250.0".parse().unwrap(), 24).unwrap();
+    let gateway: std::net::Ipv4Addr = "10.244.250.1".parse().unwrap();
+    // No bridge yet: a New start fails visibly, never a silent
+    // host-network fallback, and registers nothing.
+    let mut early = spec(root, "sleep");
+    early.pod = Some(id("earlypod"));
+    early.network = Network::New {
+        ip: "10.244.250.2".parse().unwrap(),
+        gateway,
+        mtu: 1500,
+    };
+    let err = rt.start(&id("early"), &early).unwrap_err();
+    assert!(err.to_string().contains("fleetr0"), "{err}");
+    assert!(rt.list().is_empty());
+    if let Err(e) = rt.ensure_bridge(slice, gateway, 1500) {
+        eprintln!("skipping pod networking test: ensure_bridge not permitted here: {e}");
+        return;
+    }
+    // Idempotent: a second ensure (agent reconcile tick) also succeeds.
+    rt.ensure_bridge(slice, gateway, 1500).unwrap();
+
+    let pod_spec = |pod: &str, ip: &str, arg: &str| {
+        let mut s = spec(root, arg);
+        s.pod = Some(pod.to_string());
+        s.container = Some("main".into());
+        s.network = Network::New {
+            ip: ip.parse().unwrap(),
+            gateway,
+            mtu: 1500,
+        };
+        s
+    };
+    let (pod_a, pod_b) = (id("poda"), id("podb"));
+    let (a_id, b_id) = (format!("{pod_a}.main"), format!("{pod_b}.main"));
+    // Same port in two Pods: only possible with separate netns.
+    rt.start(&a_id, &pod_spec(&pod_a, "10.244.250.2", "listen:8080"))
+        .unwrap();
+    rt.start(&b_id, &pod_spec(&pod_b, "10.244.250.3", "listen:8080"))
+        .unwrap();
+    wait_log(&rt, &a_id, "listening 8080");
+    wait_log(&rt, &b_id, "listening 8080");
+    // Host veths exist under their deterministic names, bridge too.
+    // (/proc/net/dev, not /sys/class/net: sysfs here was mounted in the
+    // parent netns and would list its interfaces, not this netns's.)
+    for pod in [&pod_a, &pod_b] {
+        assert!(iface_exists(&host_veth_name(pod)), "host veth for {pod}");
+    }
+    assert!(iface_exists("fleetr0"));
+    // The host (gateway netns) reaches Pod B by IP through the bridge.
+    {
+        use std::io::Read;
+        let mut stream = std::net::TcpStream::connect("10.244.250.3:8080").unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf.trim(), "hello");
+    }
+    // A Join sibling of Pod A shares its netns: it reaches Pod B by IP,
+    // reaches Pod A's listener on localhost, and sees only lo+eth0.
+    let join_id = format!("{pod_a}.side");
+    let mut join = spec(root, "connect:10.244.250.3:8080");
+    join.pod = Some(pod_a.clone());
+    join.container = Some("side".into());
+    join.network = Network::Join {
+        sibling_id: a_id.clone(),
+    };
+    rt.start(&join_id, &join).unwrap();
+    assert_eq!(wait_exit(&rt, &join_id), 0);
+    let log = wait_log(&rt, &join_id, "connected 10.244.250.3:8080");
+    assert!(log.contains("got=hello"), "{log}");
+    assert!(log.contains("ifaces=lo,eth0"), "{log}");
+    rt.stop(&join_id, Duration::ZERO).unwrap();
+    // Stopping the side container must not delete Pod A's host veth
+    // while its main container still holds the netns.
+    assert!(iface_exists(&host_veth_name(&pod_a)));
+
+    let mut join_local = join.clone();
+    join_local.args = vec!["/w".into(), "connect:127.0.0.1:8080".into()];
+    rt.start(&join_id, &join_local).unwrap();
+    assert_eq!(wait_exit(&rt, &join_id), 0);
+    let log = wait_log(&rt, &join_id, "connected 127.0.0.1:8080");
+    assert!(log.contains("got=hello"), "{log}");
+    rt.stop(&join_id, Duration::ZERO).unwrap();
+
+    rt.stop(&a_id, Duration::ZERO).unwrap();
+    rt.stop(&b_id, Duration::ZERO).unwrap();
+    // No orphan veths; the bridge is never deleted by the runtime.
+    for pod in [&pod_a, &pod_b] {
+        assert!(
+            !iface_exists(&host_veth_name(pod)),
+            "orphan host veth for {pod}"
+        );
+    }
+    assert!(iface_exists("fleetr0"));
 }

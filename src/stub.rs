@@ -7,10 +7,11 @@
 //! [`io::ErrorKind::Unsupported`], `stop` with [`io::ErrorKind::NotFound`],
 //! and `log_path`/`spec` return `None`. No panics, no `todo!()`.
 
-use crate::{unsupported_start_error, Info, Layout, RootfsMode, Spec};
+use crate::{unsupported_start_error, Info, Ipv4Net, Layout, RootfsMode, Spec};
 
 use std::collections::BTreeMap;
 use std::io;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,6 +46,12 @@ impl Runtime {
 
     /// Always fails with [`io::ErrorKind::Unsupported`] naming the platform.
     pub fn start(&mut self, _id: &str, _spec: &Spec) -> io::Result<()> {
+        Err(unsupported_start_error(std::env::consts::OS))
+    }
+
+    /// Always fails with [`io::ErrorKind::Unsupported`]: there is no
+    /// bridge to ensure without Linux netlink (fleetr-runtime#28).
+    pub fn ensure_bridge(&self, _slice: Ipv4Net, _gateway: Ipv4Addr, _mtu: u32) -> io::Result<()> {
         Err(unsupported_start_error(std::env::consts::OS))
     }
 
