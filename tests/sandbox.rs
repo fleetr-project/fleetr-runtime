@@ -448,6 +448,30 @@ fn failed_cgroup_apply_returns_err_instead_of_hanging() {
 /// user + mount namespace.
 const USERNS_CHILD: &str = "FLEETR_TEST_USERNS_CHILD";
 
+/// Env var set by the bridge-e2e CI workflow (fleetr-runtime#32): when
+/// present, `pod_netns_veth_bridge_end_to_end` must actually run — every
+/// skip path panics instead of returning, so a bridge-less runner fails
+/// instead of reporting green-with-skip. The child inherits it from the
+/// parent's environment.
+const REQUIRE_BRIDGE: &str = "FLEETR_REQUIRE_BRIDGE";
+
+fn require_bridge_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v != "0")
+}
+
+fn bridge_required() -> bool {
+    require_bridge_from(std::env::var_os(REQUIRE_BRIDGE).as_deref())
+}
+
+#[test]
+fn require_bridge_env_parsing() {
+    use std::ffi::OsStr;
+    assert!(!require_bridge_from(None));
+    assert!(!require_bridge_from(Some(OsStr::new("0"))));
+    assert!(require_bridge_from(Some(OsStr::new("1"))));
+    assert!(require_bridge_from(Some(OsStr::new("yes"))));
+}
+
 /// Runs `test` (an exact test name of this binary) in a fresh mount namespace
 /// with a clean proc mounted, then in a non-init user namespace, so that the
 /// inherited `/proc` mount is locked, as in a nested sandbox. Returns the
@@ -714,9 +738,18 @@ fn wait_log(rt: &Runtime, id: &str, needle: &str) -> String {
 fn pod_netns_veth_bridge_end_to_end() {
     if std::env::var_os(USERNS_CHILD).is_none() {
         if rootfs().is_none() {
+            assert!(
+                !bridge_required(),
+                "{REQUIRE_BRIDGE} is set but the test is not running as root; \
+                 the bridge path was NOT verified"
+            );
             return;
         }
         let out = run_in_userns("pod_netns_veth_bridge_end_to_end", no_extra_setup, true);
+        // Forward the child's output: its skip message otherwise stays
+        // captured here and never reaches the CI log (fleetr-runtime#32).
+        eprint!("{}", String::from_utf8_lossy(&out.stdout));
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
         assert!(
             out.status.success(),
             "stdout: {}\nstderr: {}",
@@ -752,6 +785,11 @@ fn pod_netns_veth_bridge_end_to_end() {
                 std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
             ),
             "ensure_bridge failed for a reason other than missing bridge support: {e}"
+        );
+        assert!(
+            !bridge_required(),
+            "{REQUIRE_BRIDGE} is set but ensure_bridge is not permitted here: {e}; \
+             the bridge path was NOT verified"
         );
         eprintln!("skipping pod networking test: ensure_bridge not permitted here: {e}");
         return;
