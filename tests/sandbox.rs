@@ -115,6 +115,7 @@ fn spec(rootfs: &Path, arg: &str) -> Spec {
         network: Network::Host,
         pod: None,
         container: None,
+        dns_server: None,
     }
 }
 

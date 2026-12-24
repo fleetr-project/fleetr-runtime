@@ -39,7 +39,12 @@
 //! the container records: see [`ipam`] and
 //! `Runtime::record_allocations`. Service cluster IPs are held as `/32`
 //! addresses on the bridge by `Runtime::sync_cluster_ips`, so the
-//! agent's userspace proxy can listen on them (fleetr#121).
+//! agent's userspace proxy can listen on them (fleetr#121). When
+//! [`Spec::dns_server`] is set (the agent passes the bridge gateway for
+//! non-`hostNetwork` Pods), the runtime writes `/etc/resolv.conf` into
+//! the container's own writable rootfs before releasing the child, so
+//! Service names resolve through the agent-local DNS (fleetr#122);
+//! `hostNetwork` containers keep the host resolver untouched.
 
 pub mod cache;
 pub mod cgroup;
@@ -231,6 +236,27 @@ pub struct Spec {
     /// legacy/standalone container, grouped by its id.
     pub pod: Option<String>,
     pub container: Option<String>,
+    /// Cluster DNS server to inject as `/etc/resolv.conf`'s nameserver
+    /// (fleetr#122): the agent sets the bridge gateway for
+    /// [`Network::New`]/[`Network::Join`] starts and leaves it `None`
+    /// for [`Network::Host`], whose resolver stays the host's. The
+    /// write happens into this container's own writable rootfs (the
+    /// overlay upper, or the copied tree) before the child is released,
+    /// on every start, so a slice change cannot leave a stale
+    /// nameserver; it never follows a symlink out of the rootfs.
+    pub dns_server: Option<Ipv4Addr>,
+}
+
+/// The `/etc/resolv.conf` the runtime injects for `dns_server`
+/// (docs/networking.md, "DNS" in fleetr): the gateway nameserver, the
+/// `svc.cluster.local` search domain so a bare Service name resolves,
+/// and `ndots:1` so a dotted Service name is tried as-is first.
+pub fn resolv_conf(dns_server: Ipv4Addr) -> String {
+    format!(
+        "nameserver {dns_server}\n\
+         search svc.cluster.local\n\
+         options ndots:1 timeout:2 attempts:2\n"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
