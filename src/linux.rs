@@ -7,8 +7,8 @@ use crate::cgroup;
 use crate::ipam;
 use crate::netlink;
 use crate::{
-    host_veth_name, peer_veth_name, valid_id, Info, Ipv4Net, Layout, Limits, Network, RootfsMode,
-    Spec, State, BRIDGE_NAME,
+    host_veth_name, peer_veth_name, resolv_conf, valid_id, Info, Ipv4Net, Layout, Limits, Network,
+    RootfsMode, Spec, State, BRIDGE_NAME,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,6 +147,7 @@ fn encode_record(record: &Record) -> Vec<u8> {
                 "pids_max": record.spec.limits.pids_max,
             },
             "network": network,
+            "dns_server": record.spec.dns_server.map(|ip| ip.to_string()),
         },
     }))
     .expect("record is plain JSON data")
@@ -268,6 +269,17 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
             }
         }
     };
+    // Records written before DNS injection existed have no dns_server.
+    let dns_server = match &spec["dns_server"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => {
+            Some(s.parse::<Ipv4Addr>().map_err(|_| bad("spec.dns_server"))?)
+        }
+        _ => return Err(bad("spec.dns_server")),
+    };
+    if dns_server.is_some_and(|ip| ip.is_unspecified()) {
+        return Err(bad("spec.dns_server is unspecified"));
+    }
     // Network/pod_ip consistency (docs/networking.md): the record is
     // the IPAM's allocated set, so a record whose mode and Pod IP
     // disagree must fail visibly instead of reserving the wrong thing
@@ -296,6 +308,11 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
                 return Err(bad("spec.network ip/gateway not usable in its prefix"));
             }
         }
+        Network::Host if dns_server.is_some() => {
+            // hostNetwork keeps the host resolver (docs/networking.md);
+            // a record claiming both is corrupt, not a Pod to adopt.
+            return Err(bad("dns_server set on a host-network record"));
+        }
         Network::Join { .. } if pod_ip.is_none() => {
             // Join copies the sibling's Pod IP into the record; without
             // it the allocation would be invisible and reissuable.
@@ -320,6 +337,7 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
             network,
             pod,
             container,
+            dns_server,
         },
     })
 }
@@ -945,6 +963,23 @@ impl Runtime {
                 ),
             ));
         }
+        if spec.dns_server.is_some_and(|ip| ip.is_unspecified()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dns_server must not be the unspecified address",
+            ));
+        }
+        if spec.dns_server.is_some() && matches!(spec.network, Network::Host) {
+            // hostNetwork Pods keep the host resolver untouched
+            // (docs/networking.md, "DNS"); injecting the cluster
+            // nameserver into one would silently change host-network
+            // name resolution, so refuse the contradictory spec.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dns_server set on a host-network container; \
+                 hostNetwork keeps the host resolver",
+            ));
+        }
         // Network mode validation and sibling resolution, before anything
         // is created: a Join needs a live sibling (never a Host fallback),
         // and a New must not duplicate a live Pod netns/IP (the agent
@@ -1139,6 +1174,23 @@ impl Runtime {
                 None
             }
         };
+        // Resolver injection (fleetr#122): write /etc/resolv.conf into
+        // this container's own writable rootfs before clone, so the
+        // workload never observes the image's resolver. Overlay mode
+        // writes into the upper (a regular file there shadows an image
+        // symlink at /etc/resolv.conf); copy mode writes into the copy.
+        // Either way the /etc path is resolved inside the image rootfs
+        // and a symlink escaping it fails the start visibly.
+        if let Some(dns_server) = spec.dns_server {
+            let (write_root, image_root) = match self.rootfs_mode {
+                RootfsMode::Overlay => (dir.join("upper"), spec.rootfs.clone()),
+                RootfsMode::Copy => (merged.clone(), merged.clone()),
+            };
+            if let Err(e) = write_resolv_conf(&write_root, &image_root, dns_server) {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        }
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1563,6 +1615,132 @@ fn nul_terminated(v: &[CString]) -> Vec<*const libc::c_char> {
         .collect()
 }
 
+/// Resolve `/etc` inside the image rootfs at `image_root` to a relative
+/// directory path, interpreting symlinks with container semantics: an
+/// absolute target restarts from the rootfs root, a relative target is
+/// relative to the link's directory, and `..` that would escape the
+/// rootfs is an error (docs/networking.md, "DNS": writing through to a
+/// host or shared path is never acceptable). A missing component ends
+/// resolution (the caller creates it in the writable root); a component
+/// that exists but is not a directory fails visibly, since shadowing it
+/// with a directory in the overlay upper would hide image content.
+fn resolve_etc_dir(image_root: &Path) -> io::Result<PathBuf> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    let bad = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let mut resolved: Vec<std::ffi::OsString> = Vec::new();
+    let mut pending: VecDeque<std::ffi::OsString> =
+        VecDeque::from([std::ffi::OsString::from("etc")]);
+    let mut links = 0;
+    while let Some(component) = pending.pop_front() {
+        if component == ".." {
+            if resolved.pop().is_none() {
+                return Err(bad(
+                    "rootfs /etc symlink escapes the rootfs; refusing to write resolv.conf".into(),
+                ));
+            }
+            continue;
+        }
+        if component == "." {
+            continue;
+        }
+        let candidate: PathBuf = resolved
+            .iter()
+            .fold(image_root.to_path_buf(), |path, part| path.join(part))
+            .join(&component);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                links += 1;
+                if links > 40 {
+                    return Err(bad(
+                        "rootfs /etc symlink loop; refusing to write resolv.conf".into(),
+                    ));
+                }
+                let target = std::fs::read_link(&candidate)?;
+                let mut rest: VecDeque<std::ffi::OsString> = VecDeque::new();
+                for part in target.components() {
+                    match part {
+                        Component::RootDir => resolved.clear(),
+                        Component::CurDir => {}
+                        Component::ParentDir => rest.push_back("..".into()),
+                        Component::Normal(name) => rest.push_back(name.to_os_string()),
+                        Component::Prefix(_) => {
+                            return Err(bad("rootfs /etc symlink has a path prefix".into()))
+                        }
+                    }
+                }
+                rest.extend(pending);
+                pending = rest;
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(bad(format!(
+                    "rootfs {} is not a directory; refusing to write resolv.conf",
+                    candidate.display()
+                )));
+            }
+            Ok(_) => resolved.push(component),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Missing in the image: the writable root creates it,
+                // and nothing below it can be a symlink in the image.
+                resolved.push(component);
+                resolved.extend(pending);
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(resolved.iter().collect())
+}
+
+/// Write the injected `/etc/resolv.conf` for `dns_server` into the
+/// container's writable root at `write_root` (the overlay upper, or the
+/// copied tree, where `write_root == image_root`). The `/etc` directory
+/// is resolved inside `image_root` first (see [`resolve_etc_dir`]), so
+/// an image whose `/etc` is a symlink gets the file at the link's
+/// in-rootfs target. The file itself is never written through a
+/// symlink: an existing entry (the image's symlink, in copy mode) is
+/// removed and recreated as a regular file.
+fn write_resolv_conf(write_root: &Path, image_root: &Path, dns_server: Ipv4Addr) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let etc = write_root.join(resolve_etc_dir(image_root)?);
+    std::fs::create_dir_all(&etc)?;
+    // create_dir_all follows symlinks; in copy mode the resolved path
+    // contains no image symlink by construction, and in overlay mode
+    // the upper starts empty, so `etc` here is a real directory.
+    if std::fs::symlink_metadata(&etc)?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a symlink; refusing to write resolv.conf",
+                etc.display()
+            ),
+        ));
+    }
+    let path = etc.join("resolv.conf");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a directory; refusing to write resolv.conf",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(_) => std::fs::remove_file(&path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(resolv_conf(dns_server).as_bytes())?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -1886,6 +2064,128 @@ mod tests {
         assert!(!identity_alive(pid, t + 1), "recycled pid must not match");
     }
 
+    fn resolv_test_dir(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fleetr-runtime-resolv-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolv_conf_written_into_overlay_upper_shadowing_image_symlink() {
+        let image = resolv_test_dir("image");
+        let upper = resolv_test_dir("upper");
+        std::fs::create_dir_all(image.join("etc")).unwrap();
+        // The image's resolv.conf is a symlink to a host path: the
+        // injection must land as a regular file in the upper, and the
+        // symlink target must not be touched.
+        let host_file = image.join("host-resolv.conf");
+        std::fs::write(&host_file, "nameserver 192.0.2.53\n").unwrap();
+        std::os::unix::fs::symlink(&host_file, image.join("etc/resolv.conf")).unwrap();
+        let dns: Ipv4Addr = "10.244.0.1".parse().unwrap();
+        write_resolv_conf(&upper, &image, dns).unwrap();
+        let written = upper.join("etc/resolv.conf");
+        assert!(
+            !std::fs::symlink_metadata(&written)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "upper resolv.conf must be a regular file"
+        );
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), resolv_conf(dns));
+        assert_eq!(
+            std::fs::read_to_string(&host_file).unwrap(),
+            "nameserver 192.0.2.53\n",
+            "the image symlink target must not be written through"
+        );
+        // A second start rewrites it (slice change): no stale nameserver.
+        let dns2: Ipv4Addr = "10.244.1.1".parse().unwrap();
+        write_resolv_conf(&upper, &image, dns2).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&written).unwrap(),
+            resolv_conf(dns2)
+        );
+        let _ = std::fs::remove_dir_all(&image);
+        let _ = std::fs::remove_dir_all(&upper);
+    }
+
+    #[test]
+    fn resolv_conf_follows_etc_symlink_inside_rootfs_and_refuses_escape() {
+        let image = resolv_test_dir("etc-link");
+        let upper = resolv_test_dir("etc-link-upper");
+        std::fs::create_dir_all(image.join("usr/etc")).unwrap();
+        std::os::unix::fs::symlink("usr/etc", image.join("etc")).unwrap();
+        let dns: Ipv4Addr = "10.244.0.1".parse().unwrap();
+        write_resolv_conf(&upper, &image, dns).unwrap();
+        // Written at the link's in-rootfs target, not by shadowing /etc
+        // with a directory that would hide the rest of usr/etc.
+        assert_eq!(
+            std::fs::read_to_string(upper.join("usr/etc/resolv.conf")).unwrap(),
+            resolv_conf(dns)
+        );
+        assert!(!upper.join("etc").exists());
+        // An /etc symlink escaping the rootfs fails visibly and writes
+        // nothing outside.
+        let image2 = resolv_test_dir("etc-escape");
+        let upper2 = resolv_test_dir("etc-escape-upper");
+        std::os::unix::fs::symlink("../../etc", image2.join("etc")).unwrap();
+        let err = write_resolv_conf(&upper2, &image2, dns).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert!(std::fs::read_dir(&upper2).unwrap().next().is_none());
+        // Absolute targets are container-absolute, not host-absolute.
+        let image3 = resolv_test_dir("etc-abs");
+        let upper3 = resolv_test_dir("etc-abs-upper");
+        std::fs::create_dir_all(image3.join("conf")).unwrap();
+        std::os::unix::fs::symlink("/conf", image3.join("etc")).unwrap();
+        write_resolv_conf(&upper3, &image3, dns).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(upper3.join("conf/resolv.conf")).unwrap(),
+            resolv_conf(dns)
+        );
+        for dir in [&image, &upper, &image2, &upper2, &image3, &upper3] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn resolv_conf_copy_mode_replaces_symlink_and_creates_missing_etc() {
+        let merged = resolv_test_dir("copy");
+        std::fs::create_dir_all(merged.join("etc")).unwrap();
+        let outside = resolv_test_dir("copy-outside");
+        let target = outside.join("resolv.conf");
+        std::fs::write(&target, "nameserver 192.0.2.53\n").unwrap();
+        std::os::unix::fs::symlink(&target, merged.join("etc/resolv.conf")).unwrap();
+        let dns: Ipv4Addr = "10.244.0.1".parse().unwrap();
+        write_resolv_conf(&merged, &merged, dns).unwrap();
+        assert!(!std::fs::symlink_metadata(merged.join("etc/resolv.conf"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(merged.join("etc/resolv.conf")).unwrap(),
+            resolv_conf(dns)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "nameserver 192.0.2.53\n"
+        );
+        // No /etc at all in the image: created in the writable root.
+        let bare = resolv_test_dir("bare");
+        write_resolv_conf(&bare, &bare, dns).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(bare.join("etc/resolv.conf")).unwrap(),
+            resolv_conf(dns)
+        );
+        for dir in [&merged, &outside, &bare] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     fn sample_record(pid: i32, start_time: u64) -> Record {
         Record {
             pid,
@@ -1904,6 +2204,7 @@ mod tests {
                 network: Network::Host,
                 pod: None,
                 container: None,
+                dns_server: None,
             },
         }
     }
@@ -1937,6 +2238,7 @@ mod tests {
             prefix_len: 24,
             mtu: 1500,
         };
+        net.spec.dns_server = Some("10.244.3.1".parse().unwrap());
         let decoded = decode_record(&encode_record(&net)).unwrap();
         assert_eq!(decoded.spec, net.spec);
         assert_eq!(decoded.pod_ip, net.pod_ip);
@@ -1974,6 +2276,7 @@ mod tests {
             }
         );
         assert_eq!(legacy.pod_ip, Some("10.244.3.2".parse().unwrap()));
+        assert_eq!(legacy.spec.dns_server, None);
         // Corrupt network fields are rejected, never guessed.
         for corrupt in [
             &br#"{"pid":5,"start_time":1,"pod_ip":"999.1.1.1","spec":{"rootfs":"/r","args":["/w"],"env":{}}}"#[..],
@@ -1987,6 +2290,9 @@ mod tests {
             br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"join","sibling_id":"web.main"}}}"#,
             br#"{"pid":5,"start_time":1,"pod_ip":"10.244.3.2","spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"new","ip":"10.244.3.2","gateway":"10.244.3.1","prefix_len":31,"mtu":1500}}}"#,
             br#"{"pid":5,"start_time":1,"pod_ip":"10.244.3.130","spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"new","ip":"10.244.3.130","gateway":"10.244.3.1","prefix_len":25,"mtu":1500}}}"#,
+            // dns_server on a host-network record contradicts
+            // hostNetwork keeping the host resolver (fleetr#122).
+            br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"host"},"dns_server":"10.244.3.1"}}"#,
         ] {
             assert_eq!(
                 decode_record(corrupt).map(|_| ()).unwrap_err().kind(),
