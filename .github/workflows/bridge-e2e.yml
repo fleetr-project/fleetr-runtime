@@ -54,6 +54,14 @@ jobs:
           sudo python3 scripts/userns-probe.py
       - name: Build test binary
         run: cargo test --test sandbox --no-run
+      # The userns child creates its runtime state dir under
+      # CARGO_TARGET_TMPDIR; the build step (runner-owned, 755) would
+      # deny that without CAP_DAC_OVERRIDE in the initial namespace
+      # (run 51522926380: EACCES in Runtime::new after the exec fix).
+      - name: Make target dir writable by the userns child
+        run: |
+          ls -ld "$CARGO_TARGET_DIR" "$CARGO_TARGET_DIR/tmp" || true
+          sudo chmod -R a+rwX "$CARGO_TARGET_DIR"
       - name: Run bridge e2e as root (skip = failure)
         run: |
           set -o pipefail
