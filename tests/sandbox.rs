@@ -775,6 +775,14 @@ fn pod_netns_veth_bridge_end_to_end() {
     let err = rt.start(&id("early"), &early).unwrap_err();
     assert!(err.to_string().contains("fleetr0"), "{err}");
     assert!(rt.list().is_empty());
+    // Cluster IPs need the bridge too (fleetr#121): syncing before
+    // ensure_bridge fails visibly instead of inventing an interface.
+    let cluster: std::collections::BTreeSet<std::net::Ipv4Addr> =
+        ["10.96.0.1".parse().unwrap()].into_iter().collect();
+    assert_eq!(
+        rt.sync_cluster_ips(&cluster).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
     if let Err(e) = rt.ensure_bridge(slice, gateway, 1500) {
         // Skip only where bridge creation is impossible here (no
         // CONFIG_BRIDGE -> Unsupported, no CAP_NET_ADMIN ->
@@ -797,6 +805,20 @@ fn pod_netns_veth_bridge_end_to_end() {
     }
     // Idempotent: a second ensure (agent reconcile tick) also succeeds.
     rt.ensure_bridge(slice, gateway, 1500).unwrap();
+    // Service cluster IP as a /32 on the bridge (fleetr#121): the first
+    // sync reports it added (the proxy binds/rebinds its listener), the
+    // steady-state sync reports nothing, the address is local enough to
+    // listen on, and syncing the empty set (Service deleted) removes it
+    // so the address is no longer local.
+    assert_eq!(rt.sync_cluster_ips(&cluster).unwrap(), cluster);
+    assert!(rt.sync_cluster_ips(&cluster).unwrap().is_empty());
+    let listener = std::net::TcpListener::bind("10.96.0.1:0").unwrap();
+    drop(listener);
+    assert!(rt
+        .sync_cluster_ips(&std::collections::BTreeSet::new())
+        .unwrap()
+        .is_empty());
+    assert!(std::net::TcpListener::bind("10.96.0.1:0").is_err());
 
     let pod_spec = |pod: &str, ip: &str, arg: &str| {
         let mut s = spec(root, arg);
