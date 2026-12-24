@@ -37,7 +37,9 @@
 //! silent fallback: if netns/veth/bridge setup fails, the start fails
 //! with that error. Pod IP allocation is agent-local and derived from
 //! the container records: see [`ipam`] and
-//! `Runtime::record_allocations`.
+//! `Runtime::record_allocations`. Service cluster IPs are held as `/32`
+//! addresses on the bridge by `Runtime::sync_cluster_ips`, so the
+//! agent's userspace proxy can listen on them (fleetr#121).
 
 pub mod cache;
 pub mod cgroup;

@@ -4,7 +4,7 @@
 //! shell-outs (RULES.md #1) and no extra dependencies. Only the operations
 //! the networking design (fleetr `docs/networking.md`) needs are exposed:
 //! dump links/addresses/routes, create bridge and veth links, configure a
-//! link (up, MTU, master, netns, name), add an IPv4 address and a default
+//! link (up, MTU, master, netns, name), add/remove an IPv4 address and a default
 //! route.
 //!
 //! Every operation opens its own socket, sends one request and waits for the
@@ -37,6 +37,7 @@ const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
+const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
@@ -297,6 +298,29 @@ pub fn add_addr(ifname: &str, addr: Ipv4Addr, prefix_len: u8) -> io::Result<()> 
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
         seq,
     );
+    msg.push_ifaddrmsg(AF_INET, prefix_len, RT_SCOPE_UNIVERSE, index);
+    msg.attr(IFA_LOCAL, &addr.octets());
+    msg.attr(IFA_ADDRESS, &addr.octets());
+    sock.request_ack(&msg.finish(), seq, &op)
+}
+
+/// Remove IPv4 address `addr`/`prefix_len` from the link named `ifname`.
+/// Fails with [`io::ErrorKind::NotFound`] if the link or the address is
+/// absent.
+pub fn delete_addr(ifname: &str, addr: Ipv4Addr, prefix_len: u8) -> io::Result<()> {
+    if prefix_len > 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "delete address {addr}/{prefix_len} from link {ifname:?}: prefix length over 32"
+            ),
+        ));
+    }
+    let op = format!("delete address {addr}/{prefix_len} from link {ifname:?}");
+    let index = resolve_index(ifname, &op)?;
+    let mut sock = Socket::open(&op)?;
+    let seq = sock.next_seq();
+    let mut msg = Msg::new(RTM_DELADDR, NLM_F_REQUEST | NLM_F_ACK, seq);
     msg.push_ifaddrmsg(AF_INET, prefix_len, RT_SCOPE_UNIVERSE, index);
     msg.attr(IFA_LOCAL, &addr.octets());
     msg.attr(IFA_ADDRESS, &addr.octets());

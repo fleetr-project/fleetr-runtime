@@ -10,7 +10,7 @@
 use crate::ipam;
 use crate::{unsupported_start_error, Info, Ipv4Net, Layout, RootfsMode, Spec};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -53,6 +53,15 @@ impl Runtime {
     /// Always fails with [`io::ErrorKind::Unsupported`]: there is no
     /// bridge to ensure without Linux netlink (fleetr-runtime#28).
     pub fn ensure_bridge(&self, _slice: Ipv4Net, _gateway: Ipv4Addr, _mtu: u32) -> io::Result<()> {
+        Err(unsupported_start_error(std::env::consts::OS))
+    }
+
+    /// Always fails with [`io::ErrorKind::Unsupported`]: there is no
+    /// bridge to hold cluster IPs without Linux netlink (fleetr#121).
+    pub fn sync_cluster_ips(
+        &self,
+        _desired: &BTreeSet<Ipv4Addr>,
+    ) -> io::Result<BTreeSet<Ipv4Addr>> {
         Err(unsupported_start_error(std::env::consts::OS))
     }
 

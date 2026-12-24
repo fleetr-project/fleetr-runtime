@@ -11,7 +11,7 @@ use crate::{
     Spec, State, BRIDGE_NAME,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
@@ -718,6 +718,18 @@ fn delete_pod_veth(pod: &str) -> io::Result<()> {
     }
 }
 
+/// The `/32` addresses to add and remove so the bridge holds exactly
+/// `desired` (see `Runtime::sync_cluster_ips`). Pure.
+fn cluster_ip_diff(
+    current: &BTreeSet<Ipv4Addr>,
+    desired: &BTreeSet<Ipv4Addr>,
+) -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>) {
+    (
+        desired.difference(current).copied().collect(),
+        current.difference(desired).copied().collect(),
+    )
+}
+
 impl Runtime {
     /// A runtime keeping per-container files under `state_dir`. Detects the
     /// cgroup layout and whether overlayfs can actually be used with
@@ -835,6 +847,78 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    /// Make the set of Service cluster IPs on the [`BRIDGE_NAME`] bridge
+    /// exactly `desired`: each is held as a `/32` address, so Pod traffic
+    /// to a cluster IP is delivered locally to the agent's proxy listener
+    /// (docs/networking.md, Service proxy; fleetr#121). `/32` addresses on
+    /// the bridge are agent-managed cluster IPs by construction (the
+    /// gateway carries the slice prefix), so a `/32` not in `desired` --
+    /// a deleted Service, or one left by a previous agent process -- is
+    /// removed, and a missing one is (re-)added. Idempotent; the agent
+    /// calls it on every reconcile tick, which is what restores the
+    /// addresses after the bridge was deleted and recreated under it.
+    ///
+    /// Returns the addresses that had to be added: a listener bound to
+    /// one of them may predate the address vanishing with a recreated
+    /// bridge, so the caller closes and rebinds those listeners instead
+    /// of trusting them. Fails with [`io::ErrorKind::NotFound`] when the
+    /// bridge does not exist (`ensure_bridge` must run first) and with
+    /// [`io::ErrorKind::InvalidInput`] for an address that can never be a
+    /// cluster IP (unspecified, multicast, or the limited broadcast).
+    pub fn sync_cluster_ips(&self, desired: &BTreeSet<Ipv4Addr>) -> io::Result<BTreeSet<Ipv4Addr>> {
+        for ip in desired {
+            if ip.is_unspecified() || ip.is_multicast() || *ip == Ipv4Addr::BROADCAST {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{ip} cannot be a Service cluster IP"),
+                ));
+            }
+        }
+        let bridge_index = netlink::list_links()?
+            .into_iter()
+            .find(|l| l.name == BRIDGE_NAME)
+            .map(|l| l.index)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "bridge {BRIDGE_NAME} does not exist; ensure_bridge must run \
+                         before syncing cluster IPs"
+                    ),
+                )
+            })?;
+        let current: BTreeSet<Ipv4Addr> = netlink::list_addrs()?
+            .into_iter()
+            .filter(|a| a.ifindex == bridge_index && a.prefix_len == 32)
+            .map(|a| a.addr)
+            .collect();
+        let (add, remove) = cluster_ip_diff(&current, desired);
+        // Remove first: a stale address must not linger if an add below
+        // fails, and the next tick's diff is computed from the kernel
+        // state either way, so a partial failure converges.
+        for ip in &remove {
+            match netlink::delete_addr(BRIDGE_NAME, *ip, 32) {
+                Ok(()) => {}
+                // Lost a race with another sync: already gone is the goal.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut added = BTreeSet::new();
+        for ip in &add {
+            match netlink::add_addr(BRIDGE_NAME, *ip, 32) {
+                Ok(()) => {
+                    added.insert(*ip);
+                }
+                // Present after all (another sync won the race): the
+                // address never vanished, so no listener rebind is due.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(added)
     }
 
     /// Start container `id`. Fails with `AlreadyExists` if `id` is present,
@@ -2078,6 +2162,45 @@ mod tests {
                 .ensure_bridge(slice, gateway.parse().unwrap(), mtu)
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        }
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn cluster_ip_diff_adds_missing_and_removes_stale() {
+        let set = |ips: &[&str]| -> BTreeSet<Ipv4Addr> {
+            ips.iter().map(|ip| ip.parse().unwrap()).collect()
+        };
+        // Steady state: nothing to do (the every-tick reconcile).
+        assert_eq!(
+            cluster_ip_diff(&set(&["10.96.0.1"]), &set(&["10.96.0.1"])),
+            (set(&[]), set(&[]))
+        );
+        // A new Service and a deleted one in the same pass.
+        assert_eq!(
+            cluster_ip_diff(
+                &set(&["10.96.0.1", "10.96.0.2"]),
+                &set(&["10.96.0.2", "10.96.0.3"])
+            ),
+            (set(&["10.96.0.3"]), set(&["10.96.0.1"]))
+        );
+        // Bridge recreated under the agent: every address is re-added,
+        // which is the caller's signal to rebind its listeners.
+        assert_eq!(
+            cluster_ip_diff(&set(&[]), &set(&["10.96.0.1"])),
+            (set(&["10.96.0.1"]), set(&[]))
+        );
+    }
+
+    #[test]
+    fn sync_cluster_ips_rejects_unusable_addresses_before_touching_netlink() {
+        let state_dir = adoption_state_dir("cluster-ip-validate");
+        let rt = Runtime::new(&state_dir).unwrap();
+        for bad in ["0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+            let desired: BTreeSet<Ipv4Addr> = [bad.parse().unwrap()].into_iter().collect();
+            let err = rt.sync_cluster_ips(&desired).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad}: {err}");
         }
         drop(rt);
         let _ = std::fs::remove_dir_all(&state_dir);
