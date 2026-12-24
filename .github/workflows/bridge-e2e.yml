@@ -25,6 +25,30 @@ jobs:
         run: |
           uname -r
           grep -E '^CONFIG_BRIDGE=' "/boot/config-$(uname -r)" || true
+      # fleetr-runtime#34: the first dispatched run died with EACCES from
+      # the test's run_in_userns pre_exec, before ensure_bridge. Ubuntu
+      # 24.04 runners ship kernel.apparmor_restrict_unprivileged_userns=1,
+      # which makes AppArmor deny user-namespace creation (and the uid_map
+      # write that follows) for processes without an allowing profile --
+      # hypothesis for the EACCES, verified by the probe steps below:
+      # probe the exact pre_exec sequence before and after relaxing the
+      # restriction, so the log names the failing step either way. This
+      # only changes the ephemeral runner VM, not the test or its
+      # skip=failure guard.
+      - name: Probe namespace sequence (before relaxing AppArmor userns restriction)
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns \
+            kernel.unprivileged_userns_clone user.max_user_namespaces || true
+          sudo python3 scripts/userns-probe.py || true
+      - name: Relax AppArmor unprivileged-userns restriction
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          else
+            echo 'sysctl not present on this runner; nothing to relax'
+          fi
+      - name: Probe namespace sequence (after relaxing; must pass)
+        run: sudo python3 scripts/userns-probe.py
       - name: Build test binary
         run: cargo test --test sandbox --no-run
       - name: Run bridge e2e as root (skip = failure)
