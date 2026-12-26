@@ -3325,9 +3325,12 @@ fn main() {
     } else if let Some(target) = arg.strip_prefix("connect:") {
         let addr: std::net::SocketAddr = target.parse().unwrap();
         match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(3)) {
-            Ok(mut stream) => {
+            Ok(stream) => {
                 let mut buf = String::new();
-                let _ = stream.read_to_string(&mut buf);
+                // Read one line, not to EOF: the listener holds the
+                // socket open, so read_to_string would block past the
+                // parent's wait window even on a successful connect.
+                let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut buf);
                 println!("connected got={}", buf.trim());
             }
             Err(e) => println!("connect-failed {e}"),
