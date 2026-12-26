@@ -3989,14 +3989,6 @@ fn main() {
             if wait_log(rt, "pod.main", "connected got=hello") {
                 b'y'
             } else if wait_log(rt, "pod.main", "connect-failed") {
-                // Diagnostic (fleetr-runtime#44): conntrack shows
-                // whether NAT translation was applied to the dial.
-                for path in ["/proc/net/nf_conntrack", "/proc/net/route"] {
-                    eprintln!(
-                        "nat-egress diagnostic {path}: {}",
-                        std::fs::read_to_string(path).unwrap_or_else(|e| format!("<{e}>"))
-                    );
-                }
                 b'f'
             } else {
                 b'E'
