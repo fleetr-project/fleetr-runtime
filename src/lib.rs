@@ -42,7 +42,10 @@
 //! agent's userspace proxy can listen on them (fleetr#121). Cross-Node Pod
 //! routes (one per peer Node slice, via its host address, protocol
 //! [`NODE_ROUTE_PROTOCOL`]) are reconciled by `Runtime::sync_node_routes`
-//! (fleetr-runtime#38). When
+//! (fleetr-runtime#38). NAT egress (the `ip fleetr` nftables table:
+//! masquerade outside the Pod/Service CIDRs, forward accepts, and the
+//! `--no-nat-egress` isolation variant) is reconciled by
+//! `Runtime::sync_nat_egress` (fleetr-runtime#39). When
 //! [`Spec::dns_server`] is set (the agent passes the bridge gateway for
 //! non-`hostNetwork` Pods), the runtime writes `/etc/resolv.conf` into
 //! the container's own writable rootfs before releasing the child, so
@@ -65,6 +68,8 @@ use std::path::PathBuf;
 mod linux;
 #[cfg(target_os = "linux")]
 mod netlink;
+#[cfg(target_os = "linux")]
+mod nft;
 #[cfg(target_os = "linux")]
 pub use linux::Runtime;
 

@@ -6,6 +6,7 @@
 use crate::cgroup;
 use crate::ipam;
 use crate::netlink;
+use crate::nft;
 use crate::{
     host_veth_name, peer_veth_name, resolv_conf, valid_id, Info, Ipv4Net, Layout, Limits, Network,
     RootfsMode, Spec, State, BRIDGE_NAME, NODE_ROUTE_PROTOCOL,
@@ -763,6 +764,31 @@ fn enable_ip_forward() -> io::Result<()> {
     }
 }
 
+/// Refuse NAT egress CIDRs that can never be right, before touching
+/// the kernel (fleetr-runtime#39): a `/0` Pod CIDR would masquerade
+/// (or, with NAT off, drop) all forwarded traffic, and overlapping
+/// Pod/Service CIDRs make the masquerade exclusions meaningless (the
+/// server already refuses to start with overlapping ranges,
+/// docs/networking.md; this is the same check at the syscall
+/// boundary). Pure.
+fn validate_nat_cidrs(pod_cidr: Ipv4Net, service_cidr: Ipv4Net) -> io::Result<()> {
+    for (name, cidr) in [("pod", pod_cidr), ("service", service_cidr)] {
+        if cidr.prefix_len == 0 || cidr.prefix_len > 30 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name} CIDR {cidr} is not a usable NAT egress range"),
+            ));
+        }
+    }
+    if pod_cidr.overlaps(&service_cidr) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pod CIDR {pod_cidr} overlaps service CIDR {service_cidr}"),
+        ));
+    }
+    Ok(())
+}
+
 /// What one cross-Node route reconcile must do (fleetr-runtime#38).
 #[derive(Debug, Default, PartialEq, Eq)]
 struct NodeRoutePlan {
@@ -1121,6 +1147,35 @@ impl Runtime {
             )?;
         }
         Ok(plan.warnings)
+    }
+
+    /// Reconcile the NAT egress table (fleetr-runtime#39, design in
+    /// fleetr `docs/cross-node-networking.md`): the `ip fleetr`
+    /// nftables table masquerading Pod-sourced traffic destined
+    /// outside both `pod_cidr` and `service_cidr`, plus the forward
+    /// accepts Pod traffic needs regardless of the host FORWARD
+    /// policy. With `nat_enabled` false there is no masquerade and
+    /// Pod-sourced forwarding is scoped to Pod-to-Pod destinations
+    /// with a final drop, so Pods are isolated from the LAN even
+    /// under a host FORWARD policy of ACCEPT (the agent's
+    /// `--no-nat-egress`). Also enables IPv4 forwarding, like
+    /// [`Runtime::sync_node_routes`].
+    ///
+    /// Atomic whole-table replace, idempotent on every agent tick and
+    /// across restarts: no duplicate rules, no stale rule after a
+    /// CIDR change. The table is left in place on agent shutdown
+    /// (adopted Pods keep their egress); removing it is an operator
+    /// action on a drained Node. Refuses overlapping or unusable
+    /// CIDRs before touching the kernel.
+    pub fn sync_nat_egress(
+        &self,
+        pod_cidr: Ipv4Net,
+        service_cidr: Ipv4Net,
+        nat_enabled: bool,
+    ) -> io::Result<()> {
+        validate_nat_cidrs(pod_cidr, service_cidr)?;
+        enable_ip_forward()?;
+        nft::sync_nat_table(pod_cidr, service_cidr, nat_enabled)
     }
 
     /// This host's IPv4 interface addresses with prefix lengths, for the
@@ -2799,6 +2854,31 @@ mod tests {
     }
 
     #[test]
+    fn sync_nat_egress_rejects_unusable_cidrs_before_touching_kernel() {
+        let state_dir = adoption_state_dir("nat-validate");
+        let rt = Runtime::new(&state_dir).unwrap();
+        for (pod, svc) in [
+            ("0.0.0.0/0", "10.96.0.0/16"),        // would NAT/drop everything
+            ("10.244.0.0/16", "0.0.0.0/0"),       // exclusion of everything
+            ("10.244.0.0/31", "10.96.0.0/16"),    // no usable Pod addresses
+            ("10.244.0.0/16", "10.244.0.0/16"),   // identical ranges
+            ("10.244.0.0/16", "10.244.128.0/17"), // service inside pod
+            ("10.96.0.0/17", "10.96.0.0/16"),     // pod inside service
+        ] {
+            let err = rt
+                .sync_nat_egress(pod.parse().unwrap(), svc.parse().unwrap(), true)
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "{pod} {svc}: {err}"
+            );
+        }
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
     fn cluster_ip_diff_adds_missing_and_removes_stale() {
         let set = |ips: &[&str]| -> BTreeSet<Ipv4Addr> {
             ips.iter().map(|ip| ip.parse().unwrap()).collect()
@@ -3593,5 +3673,335 @@ fn main() {
             let _ = netlink::delete_link(name);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fleetr-runtime#39 acceptance, privileged: one netns acts as a
+    /// Node on a LAN bridge in the parent namespace, which also plays
+    /// the external host. A Pod dials the external address and the
+    /// external side observes the Node's host address as source
+    /// (masquerade) with replies returning (conntrack); re-syncing is
+    /// idempotent; with NAT off the same dial fails (the drop rule,
+    /// under the namespace's default FORWARD policy ACCEPT) while
+    /// Pod-to-Pod on the bridge still works; re-enabling NAT restores
+    /// egress. Gated on `FLEETR_REQUIRE_NAT_EGRESS` like the bridge /
+    /// cross-Node workflows (skip = failure there): forking a Node
+    /// child from a parallel test process is only sound
+    /// single-threaded, which the workflow guarantees.
+    #[test]
+    fn nat_egress_end_to_end() {
+        use std::io::{Read as _, Write as _};
+        if std::env::var_os("FLEETR_REQUIRE_NAT_EGRESS").is_none() {
+            eprintln!("skipping NAT egress test: FLEETR_REQUIRE_NAT_EGRESS not set");
+            return;
+        }
+        // SAFETY: plain syscall without arguments.
+        assert_eq!(unsafe { libc::geteuid() }, 0, "NAT egress test needs root");
+
+        let dir = adoption_state_dir("nat-egress");
+        let rootfs = dir.join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        let src = dir.join("w.rs");
+        std::fs::write(
+            &src,
+            r#"
+use std::io::{Read, Write};
+fn main() {
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    if arg == "listen" {
+        let listener = std::net::TcpListener::bind("0.0.0.0:8080").unwrap();
+        println!("listening");
+        std::io::stdout().flush().unwrap();
+        let (mut stream, peer) = listener.accept().unwrap();
+        println!("peer {}", peer.ip());
+        std::io::stdout().flush().unwrap();
+        let _ = stream.write_all(b"hello\n");
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    } else if let Some(target) = arg.strip_prefix("connect:") {
+        let addr: std::net::SocketAddr = target.parse().unwrap();
+        match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(3)) {
+            Ok(mut stream) => {
+                let mut buf = String::new();
+                let _ = stream.read_to_string(&mut buf);
+                println!("connected got={}", buf.trim());
+            }
+            Err(e) => println!("connect-failed {e}"),
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let out = std::process::Command::new(rustc)
+            .args(["-O", "-C", "target-feature=+crt-static", "-o"])
+            .arg(rootfs.join("w"))
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // LAN bridge + external host address in this (parent) netns.
+        let lan = "flanbr39";
+        for name in [lan, "flannat", "flan0nat"] {
+            let _ = netlink::delete_link(name);
+        }
+        netlink::create_bridge(lan).expect("create LAN bridge");
+        netlink::add_addr(lan, "192.168.99.1".parse().unwrap(), 24).unwrap();
+        netlink::set_link_up(lan).unwrap();
+        let lan_index = netlink::list_links()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == lan)
+            .unwrap()
+            .index;
+        netlink::create_veth("flannat", "flan0nat").unwrap();
+        netlink::set_master("flannat", lan_index).unwrap();
+        netlink::set_link_up("flannat").unwrap();
+
+        let mut cmd_pipe = [0i32; 2];
+        let mut resp_pipe = [0i32; 2];
+        // SAFETY: pipe() fills both arrays on success.
+        unsafe {
+            assert_eq!(libc::pipe(cmd_pipe.as_mut_ptr()), 0);
+            assert_eq!(libc::pipe(resp_pipe.as_mut_ptr()), 0);
+        }
+        // SAFETY: fork; the child runs the Node body below and never
+        // returns, the parent keeps the pipe ends it owns.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork node child");
+        if pid == 0 {
+            // SAFETY: closing the parent's ends in the child.
+            unsafe {
+                libc::close(cmd_pipe[1]);
+                libc::close(resp_pipe[0]);
+            }
+            nat_node_child(&rootfs, &dir.join("state"), cmd_pipe[0], resp_pipe[1]);
+        }
+        // SAFETY: closing the child's ends in the parent.
+        unsafe {
+            libc::close(cmd_pipe[0]);
+            libc::close(resp_pipe[1]);
+        }
+        let (cmd, resp) = (cmd_pipe[1], resp_pipe[0]);
+        let send = |byte: u8| -> u8 {
+            // SAFETY: cmd/resp are live pipe fds owned by this test.
+            unsafe {
+                assert_eq!(libc::write(cmd, &byte as *const u8 as *const _, 1), 1);
+                let mut buf = [0u8; 1];
+                assert_eq!(libc::read(resp, buf.as_mut_ptr() as *mut _, 1), 1);
+                buf[0]
+            }
+        };
+        // Wait for the child's netns, move its LAN peer in, release it.
+        let mut buf = [0u8; 1];
+        // SAFETY: resp is a live pipe fd.
+        assert_eq!(
+            unsafe { libc::read(resp, buf.as_mut_ptr() as *mut _, 1) },
+            1
+        );
+        assert_eq!(buf[0], b'r');
+        netlink::move_to_netns("flan0nat", pid).unwrap();
+        assert_eq!(send(b'g'), b'R', "node setup");
+
+        // External listener: reports the source address it observes,
+        // which is the masquerade assertion.
+        let listener = std::net::TcpListener::bind("192.168.99.1:18080").unwrap();
+        let (peer_tx, peer_rx) = std::sync::mpsc::channel::<std::net::IpAddr>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = peer_tx.send(stream.peer_addr().unwrap().ip());
+                let _ = stream.write_all(b"hello\n");
+                let mut sink = [0u8; 64];
+                let _ = stream.read(&mut sink);
+            }
+        });
+        let observed_peer = |peer_rx: &std::sync::mpsc::Receiver<std::net::IpAddr>| {
+            peer_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("external host saw the Pod dial")
+        };
+
+        // NAT on (synced twice in setup: idempotent): Pod reaches the
+        // external host, seen as the Node's host address, reply works.
+        assert_eq!(send(b'C'), b'y', "Pod reaches external host via NAT");
+        assert_eq!(
+            observed_peer(&peer_rx),
+            "192.168.99.11".parse::<Ipv4Addr>().unwrap(),
+            "external host must see the Node host address, not the Pod IP"
+        );
+        assert_eq!(send(b'S'), b's');
+        // NAT off: the same dial is dropped, Pod-to-Pod still works.
+        assert_eq!(send(b'N'), b'n', "sync NAT off");
+        assert_eq!(send(b'C'), b'f', "NAT off: external dial must fail");
+        assert_eq!(send(b'S'), b's');
+        assert_eq!(send(b'L'), b'l', "peer Pod listens");
+        assert_eq!(send(b'P'), b'y', "NAT off: Pod-to-Pod still works");
+        assert_eq!(send(b'S'), b's');
+        // NAT back on (whole-table replace again): egress restored.
+        assert_eq!(send(b'E'), b'e', "sync NAT on again");
+        assert_eq!(send(b'C'), b'y', "NAT re-enabled: egress works again");
+        assert_eq!(
+            observed_peer(&peer_rx),
+            "192.168.99.11".parse::<Ipv4Addr>().unwrap()
+        );
+        assert_eq!(send(b'S'), b's');
+
+        // SAFETY: pid is our forked child; kill and reap it.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut status = 0;
+            libc::waitpid(pid, &mut status, 0);
+            libc::close(cmd);
+            libc::close(resp);
+        }
+        for name in ["flannat", lan] {
+            let _ = netlink::delete_link(name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Node child body for `nat_egress_end_to_end`; never returns.
+    /// Commands: `C` Pod dials the external host, `L` peer Pod
+    /// listens, `P` Pod dials the peer Pod, `S` stop Pods, `N` sync
+    /// NAT off, `E` sync NAT on.
+    fn nat_node_child(rootfs: &Path, state_dir: &Path, cmd: i32, resp: i32) -> ! {
+        let write_byte = |b: u8| {
+            // SAFETY: resp is a live pipe fd.
+            unsafe { libc::write(resp, &b as *const u8 as *const _, 1) };
+        };
+        let read_byte = || -> u8 {
+            let mut buf = [0u8; 1];
+            // SAFETY: cmd is a live pipe fd.
+            let n = unsafe { libc::read(cmd, buf.as_mut_ptr() as *mut _, 1) };
+            if n != 1 {
+                // SAFETY: parent is gone; exit without destructors.
+                unsafe { libc::_exit(2) };
+            }
+            buf[0]
+        };
+        let fail = |what: &str, e: &dyn std::fmt::Display| -> ! {
+            eprintln!("nat-egress child: {what}: {e}");
+            write_byte(b'E');
+            // SAFETY: exit without running destructors after fork.
+            unsafe { libc::_exit(1) }
+        };
+        // SAFETY: single-threaded child after fork (workflow runs
+        // --test-threads=1); unshare into this Node's netns.
+        if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+            fail("unshare netns", &io::Error::last_os_error());
+        }
+        write_byte(b'r');
+        if read_byte() != b'g' {
+            fail("handshake", &"expected go");
+        }
+        let pod_cidr: Ipv4Net = "10.244.0.0/16".parse().unwrap();
+        let svc_cidr: Ipv4Net = "10.96.0.0/16".parse().unwrap();
+        let setup = (|| -> io::Result<Runtime> {
+            netlink::rename_link("flan0nat", "lan0")?;
+            netlink::add_addr("lan0", "192.168.99.11".parse().unwrap(), 24)?;
+            netlink::set_link_up("lan0")?;
+            netlink::set_link_up("lo")?;
+            netlink::add_default_route("lan0", "192.168.99.1".parse().unwrap())?;
+            let rt = Runtime::new(state_dir)?;
+            rt.ensure_bridge(
+                "10.244.38.0/24".parse().unwrap(),
+                "10.244.38.1".parse().unwrap(),
+                1500,
+            )?;
+            rt.sync_nat_egress(pod_cidr, svc_cidr, true)?;
+            // Idempotent: a second sync (agent restart tick) replaces
+            // the table with an identical one, never duplicates rules.
+            rt.sync_nat_egress(pod_cidr, svc_cidr, true)?;
+            Ok(rt)
+        })();
+        let mut rt = match setup {
+            Ok(rt) => rt,
+            Err(e) => fail("setup", &e),
+        };
+        write_byte(b'R');
+        let pod_spec = |pod: &str, ip: &str, arg: String| Spec {
+            rootfs: rootfs.to_path_buf(),
+            args: vec!["/w".into(), arg],
+            network: Network::New {
+                ip: ip.parse().unwrap(),
+                gateway: "10.244.38.1".parse().unwrap(),
+                prefix_len: 24,
+                mtu: 1500,
+            },
+            pod: Some(pod.into()),
+            container: Some("main".into()),
+            ..Default::default()
+        };
+        let wait_log = |rt: &Runtime, id: &str, needle: &str| -> bool {
+            let Some(path) = rt.log_path(id) else {
+                return false;
+            };
+            for _ in 0..100 {
+                if std::fs::read_to_string(&path)
+                    .map(|log| log.contains(needle))
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        };
+        let connect = |rt: &mut Runtime, target: &str| -> u8 {
+            if let Err(e) = rt.start(
+                "pod.main",
+                &pod_spec("pod", "10.244.38.2", format!("connect:{target}")),
+            ) {
+                fail("start connect pod", &e);
+            }
+            if wait_log(rt, "pod.main", "connected got=hello") {
+                b'y'
+            } else if wait_log(rt, "pod.main", "connect-failed") {
+                b'f'
+            } else {
+                b'E'
+            }
+        };
+        loop {
+            match read_byte() {
+                b'C' => write_byte(connect(&mut rt, "192.168.99.1:18080")),
+                b'P' => write_byte(connect(&mut rt, "10.244.38.3:8080")),
+                b'L' => {
+                    if let Err(e) = rt.start(
+                        "peer.main",
+                        &pod_spec("peer", "10.244.38.3", "listen".into()),
+                    ) {
+                        fail("start peer pod", &e);
+                    }
+                    write_byte(if wait_log(&rt, "peer.main", "listening") {
+                        b'l'
+                    } else {
+                        b'E'
+                    });
+                }
+                b'S' => {
+                    let _ = rt.stop("pod.main", Duration::from_secs(2));
+                    let _ = rt.stop("peer.main", Duration::from_secs(2));
+                    write_byte(b's');
+                }
+                b'N' => match rt.sync_nat_egress(pod_cidr, svc_cidr, false) {
+                    Ok(()) => write_byte(b'n'),
+                    Err(e) => fail("sync NAT off", &e),
+                },
+                b'E' => match rt.sync_nat_egress(pod_cidr, svc_cidr, true) {
+                    Ok(()) => write_byte(b'e'),
+                    Err(e) => fail("sync NAT on", &e),
+                },
+                _ => {
+                    // SAFETY: exit without destructors after fork.
+                    unsafe { libc::_exit(0) }
+                }
+            }
+        }
     }
 }
