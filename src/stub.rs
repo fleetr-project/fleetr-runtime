@@ -76,6 +76,17 @@ impl Runtime {
         Err(unsupported_start_error(std::env::consts::OS))
     }
 
+    /// Always fails with [`io::ErrorKind::Unsupported`]: no nftables
+    /// without Linux (fleetr-runtime#39).
+    pub fn sync_nat_egress(
+        &self,
+        _pod_cidr: Ipv4Net,
+        _service_cidr: Ipv4Net,
+        _nat_enabled: bool,
+    ) -> io::Result<()> {
+        Err(unsupported_start_error(std::env::consts::OS))
+    }
+
     /// Always fails with [`io::ErrorKind::Unsupported`] (fleetr#132).
     pub fn local_ipv4_addrs(&self) -> io::Result<Vec<(Ipv4Addr, u8)>> {
         Err(unsupported_start_error(std::env::consts::OS))
