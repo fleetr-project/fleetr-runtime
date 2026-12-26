@@ -3839,7 +3839,19 @@ fn main() {
 
         // NAT on (synced twice in setup: idempotent): Pod reaches the
         // external host, seen as the Node's host address, reply works.
-        assert_eq!(send(b'C'), b'y', "Pod reaches external host via NAT");
+        let dial = send(b'C');
+        if dial != b'y' {
+            // Diagnostic (fleetr-runtime#44): did the external host
+            // see the dial at all, and with which source? That
+            // distinguishes "never left the Node" from "left
+            // unmasqueraded / reply unroutable".
+            eprintln!(
+                "nat-egress diagnostic: dial={} observed_peer={:?}",
+                dial as char,
+                peer_rx.recv_timeout(Duration::from_secs(2))
+            );
+        }
+        assert_eq!(dial, b'y', "Pod reaches external host via NAT");
         assert_eq!(
             observed_peer(&peer_rx),
             "192.168.99.11".parse::<Ipv4Addr>().unwrap(),
@@ -3973,6 +3985,14 @@ fn main() {
             if wait_log(rt, "pod.main", "connected got=hello") {
                 b'y'
             } else if wait_log(rt, "pod.main", "connect-failed") {
+                // Diagnostic (fleetr-runtime#44): conntrack shows
+                // whether NAT translation was applied to the dial.
+                for path in ["/proc/net/nf_conntrack", "/proc/net/route"] {
+                    eprintln!(
+                        "nat-egress diagnostic {path}: {}",
+                        std::fs::read_to_string(path).unwrap_or_else(|e| format!("<{e}>"))
+                    );
+                }
                 b'f'
             } else {
                 b'E'

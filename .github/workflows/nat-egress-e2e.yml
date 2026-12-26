@@ -46,10 +46,27 @@ jobs:
       - name: Run NAT egress e2e as root (skip = failure)
         run: |
           set -o pipefail
+          # Packet capture of the external dial, for diagnosing
+          # masquerade/routing failures (fleetr-runtime#44).
+          if command -v tcpdump >/dev/null; then
+            sudo tcpdump -i any -n 'port 18080' > tcpdump.log 2>&1 &
+            echo $! > tcpdump.pid
+          fi
+          status=0
           sudo env "PATH=$PATH" "HOME=$HOME" "FLEETR_REQUIRE_NAT_EGRESS=1" \
             "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
             cargo test --lib linux::tests::nat_egress_end_to_end \
-              -- --exact --nocapture --test-threads=1 2>&1 | tee nat-egress-e2e.log
+              -- --exact --nocapture --test-threads=1 2>&1 | tee nat-egress-e2e.log \
+            || status=$?
+          if [ -f tcpdump.pid ]; then
+            sudo kill "$(cat tcpdump.pid)" || true
+            sleep 1
+            echo '--- tcpdump port 18080 ---'
+            cat tcpdump.log || true
+          fi
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
           if grep -q 'skipping' nat-egress-e2e.log; then
             echo '::error::test skipped on the runner; NAT egress path NOT verified'
             exit 1
