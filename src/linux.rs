@@ -3394,6 +3394,7 @@ fn main() {
             remote_slice: &str,
             remote_host: &str,
             remote_pod: &str,
+            id: &str,
             rootfs: &Path,
             state_dir: &Path,
             cmd: i32,
@@ -3477,7 +3478,7 @@ fn main() {
                 ..Default::default()
             };
             let wait_log = |rt: &Runtime, needle: &str| -> bool {
-                let Some(path) = rt.log_path("pod.main") else {
+                let Some(path) = rt.log_path(id) else {
                     return false;
                 };
                 for _ in 0..100 {
@@ -3494,7 +3495,7 @@ fn main() {
             loop {
                 match read_byte() {
                     b'L' => {
-                        if let Err(e) = rt.start("pod.main", &pod_spec("listen".into())) {
+                        if let Err(e) = rt.start(id, &pod_spec("listen".into())) {
                             fail("start listener pod", &e);
                         }
                         write_byte(if wait_log(&rt, "listening") {
@@ -3505,7 +3506,7 @@ fn main() {
                     }
                     b'C' => {
                         if let Err(e) =
-                            rt.start("pod.main", &pod_spec(format!("connect:{remote_pod}:8080")))
+                            rt.start(id, &pod_spec(format!("connect:{remote_pod}:8080")))
                         {
                             fail("start connect pod", &e);
                         }
@@ -3524,7 +3525,7 @@ fn main() {
                         write_byte(if seen { b'y' } else { b'n' });
                     }
                     b'S' => {
-                        if let Err(e) = rt.stop("pod.main", Duration::from_secs(2)) {
+                        if let Err(e) = rt.stop(id, Duration::from_secs(2)) {
                             fail("stop pod", &e);
                         }
                         write_byte(b's');
@@ -3603,6 +3604,11 @@ fn main() {
                     remote_slice,
                     remote_host,
                     remote_pod,
+                    // Distinct container id per Node: both Nodes share
+                    // this host, so one id would put both Pods in the
+                    // same cgroup and stop() could not remove it while
+                    // the peer Pod lives.
+                    &format!("pod{tag}.main"),
                     &rootfs,
                     &dir.join(format!("state-{tag}")),
                     cmd_pipe[0],
