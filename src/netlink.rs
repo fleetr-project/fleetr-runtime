@@ -28,6 +28,7 @@ const NLM_F_ACK: u16 = 0x0004;
 const NLM_F_DUMP: u16 = 0x0300; // NLM_F_ROOT | NLM_F_MATCH
 const NLM_F_EXCL: u16 = 0x0200;
 const NLM_F_CREATE: u16 = 0x0400;
+const NLM_F_REPLACE: u16 = 0x0100;
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -40,6 +41,7 @@ const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 
 const IFLA_IFNAME: u16 = 3;
@@ -111,6 +113,9 @@ pub struct RouteInfo {
     pub oif: Option<u32>,
     pub gateway: Option<Ipv4Addr>,
     pub table: u8,
+    /// `rtm_protocol`: who installed the route (kernel, static, or
+    /// fleetr's [`crate::NODE_ROUTE_PROTOCOL`]).
+    pub protocol: u8,
 }
 
 /// All links in the current network namespace.
@@ -351,6 +356,77 @@ pub fn add_default_route(ifname: &str, gateway: Ipv4Addr) -> io::Result<()> {
     msg.attr(RTA_GATEWAY, &gateway.octets());
     msg.attr_u32(RTA_OIF, index);
     sock.request_ack(&msg.finish(), seq, &op)
+}
+
+/// Install or atomically replace the route `dst`/`prefix_len` via
+/// `gateway` in the main table, tagged with `protocol` so reconciliation
+/// can tell its own routes from the operator's (fleetr-runtime#38).
+/// Replace semantics: an address change for a slice is one
+/// `RTM_NEWROUTE`, never a delete-then-add gap. The kernel rejects an
+/// off-link gateway (`Nexthop has invalid gateway`); callers check
+/// on-link first for a legible error.
+pub fn replace_route(
+    dst: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Ipv4Addr,
+    protocol: u8,
+) -> io::Result<()> {
+    validate_route(dst, prefix_len, gateway)?;
+    let op = format!("replace route {dst}/{prefix_len} via {gateway} proto {protocol}");
+    let mut sock = Socket::open(&op)?;
+    let seq = sock.next_seq();
+    let mut msg = Msg::new(
+        RTM_NEWROUTE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    msg.push_rtmsg(
+        AF_INET,
+        prefix_len,
+        RT_TABLE_MAIN,
+        protocol,
+        RT_SCOPE_UNIVERSE,
+        RTN_UNICAST,
+    );
+    msg.attr(RTA_DST, &dst.octets());
+    msg.attr(RTA_GATEWAY, &gateway.octets());
+    sock.request_ack(&msg.finish(), seq, &op)
+}
+
+/// Withdraw the route `dst`/`prefix_len` via `gateway` tagged `protocol`
+/// from the main table. Fails with [`io::ErrorKind::NotFound`] if absent.
+pub fn delete_route(
+    dst: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Ipv4Addr,
+    protocol: u8,
+) -> io::Result<()> {
+    validate_route(dst, prefix_len, gateway)?;
+    let op = format!("delete route {dst}/{prefix_len} via {gateway} proto {protocol}");
+    let mut sock = Socket::open(&op)?;
+    let seq = sock.next_seq();
+    let mut msg = Msg::new(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, seq);
+    msg.push_rtmsg(
+        AF_INET,
+        prefix_len,
+        RT_TABLE_MAIN,
+        protocol,
+        RT_SCOPE_UNIVERSE,
+        RTN_UNICAST,
+    );
+    msg.attr(RTA_DST, &dst.octets());
+    msg.attr(RTA_GATEWAY, &gateway.octets());
+    sock.request_ack(&msg.finish(), seq, &op)
+}
+
+fn validate_route(dst: Ipv4Addr, prefix_len: u8, gateway: Ipv4Addr) -> io::Result<()> {
+    if prefix_len > 32 || gateway.is_unspecified() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("route {dst}/{prefix_len} via {gateway}: bad prefix length or gateway"),
+        ));
+    }
+    Ok(())
 }
 
 /// Shared `RTM_NEWLINK` modify path (no `NLM_F_CREATE`): set `flags` bits
@@ -943,6 +1019,7 @@ fn parse_route(payload: &[u8]) -> io::Result<Option<RouteInfo>> {
         oif: None,
         gateway: None,
         table: payload[4],
+        protocol: payload[5],
     };
     for attr in Attrs::new(&payload[RTMSG_LEN..]) {
         let (attr_type, value) = attr?;
@@ -1124,6 +1201,7 @@ mod tests {
                 oif: Some(5),
                 gateway: Some(Ipv4Addr::new(10, 88, 0, 1)),
                 table: RT_TABLE_MAIN,
+                protocol: 0,
             })
         );
 

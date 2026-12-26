@@ -65,6 +65,22 @@ impl Runtime {
         Err(unsupported_start_error(std::env::consts::OS))
     }
 
+    /// Always fails with [`io::ErrorKind::Unsupported`]: no netlink
+    /// routes without Linux (fleetr-runtime#38).
+    pub fn sync_node_routes(
+        &self,
+        _desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
+        _pod_cidr: Ipv4Net,
+        _keep: &BTreeSet<Ipv4Net>,
+    ) -> io::Result<Vec<String>> {
+        Err(unsupported_start_error(std::env::consts::OS))
+    }
+
+    /// Always fails with [`io::ErrorKind::Unsupported`] (fleetr#132).
+    pub fn local_ipv4_addrs(&self) -> io::Result<Vec<(Ipv4Addr, u8)>> {
+        Err(unsupported_start_error(std::env::consts::OS))
+    }
+
     /// Always fails with [`io::ErrorKind::NotFound`]: nothing ever started.
     pub fn stop(&mut self, id: &str, _grace: Duration) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::NotFound, id.to_string()))

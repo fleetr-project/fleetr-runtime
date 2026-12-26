@@ -1,0 +1,43 @@
+name: Cross-Node e2e (root)
+
+# fleetr-runtime#38 acceptance: two netns-as-Nodes on a LAN bridge,
+# Pod-to-Pod TCP both directions via protocol-196 slice routes, then
+# route withdrawal. Needs root + CONFIG_BRIDGE, so it runs on
+# ubuntu-latest like bridge-e2e.yml (manual dispatch until stable).
+# A skip is a failure: green-with-skip proves nothing. Hypothesis, to
+# be confirmed by the first dispatched run: ubuntu-latest permits
+# ip_forward toggling inside a namespace.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cross-node-e2e:
+    name: cross_node_pod_routes_end_to_end (root)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: /tmp/fleetr-cross-node-target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show kernel, bridge support and ip_forward
+        run: |
+          uname -r
+          grep -E '^CONFIG_BRIDGE=' "/boot/config-$(uname -r)" || true
+          sysctl net.ipv4.ip_forward || true
+      - name: Build test binary
+        run: cargo test --lib --no-run
+      - name: Run cross-Node e2e as root (skip = failure)
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" "HOME=$HOME" "FLEETR_REQUIRE_CROSS_NODE=1" \
+            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            cargo test --lib cross_node_pod_routes_end_to_end \
+              -- --exact --nocapture --test-threads=1 2>&1 | tee cross-node-e2e.log
+          if grep -q 'skipping' cross-node-e2e.log; then
+            echo '::error::test skipped on the runner; cross-Node path NOT verified'
+            exit 1
+          fi
+          grep -q 'cross_node_pod_routes_end_to_end.*ok' cross-node-e2e.log
