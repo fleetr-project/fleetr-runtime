@@ -34,10 +34,11 @@ jobs:
           set -o pipefail
           sudo env "PATH=$PATH" "HOME=$HOME" "FLEETR_REQUIRE_CROSS_NODE=1" \
             "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-            cargo test --lib cross_node_pod_routes_end_to_end \
+            cargo test --lib linux::tests::cross_node_pod_routes_end_to_end \
               -- --exact --nocapture --test-threads=1 2>&1 | tee cross-node-e2e.log
           if grep -q 'skipping' cross-node-e2e.log; then
             echo '::error::test skipped on the runner; cross-Node path NOT verified'
             exit 1
           fi
+          grep -q 'running 1 test' cross-node-e2e.log
           grep -q 'cross_node_pod_routes_end_to_end.*ok' cross-node-e2e.log
