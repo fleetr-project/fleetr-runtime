@@ -3524,7 +3524,9 @@ fn main() {
                         write_byte(if seen { b'y' } else { b'n' });
                     }
                     b'S' => {
-                        let _ = rt.stop("pod.main", Duration::from_secs(2));
+                        if let Err(e) = rt.stop("pod.main", Duration::from_secs(2)) {
+                            fail("stop pod", &e);
+                        }
                         write_byte(b's');
                     }
                     b'W' => {
