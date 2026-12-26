@@ -8,7 +8,7 @@ use crate::ipam;
 use crate::netlink;
 use crate::{
     host_veth_name, peer_veth_name, resolv_conf, valid_id, Info, Ipv4Net, Layout, Limits, Network,
-    RootfsMode, Spec, State, BRIDGE_NAME,
+    RootfsMode, Spec, State, BRIDGE_NAME, NODE_ROUTE_PROTOCOL,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -748,6 +748,122 @@ fn cluster_ip_diff(
     )
 }
 
+/// Set `net.ipv4.ip_forward=1` by writing the proc file directly (no
+/// `sysctl` shell-out, RULES.md #1). Never sets it back to 0.
+fn enable_ip_forward() -> io::Result<()> {
+    let path = "/proc/sys/net/ipv4/ip_forward";
+    match std::fs::read_to_string(path) {
+        Ok(v) if v.trim() == "1" => Ok(()),
+        _ => std::fs::write(path, "1\n").map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("enable IPv4 forwarding ({path}): {e}; cross-Node Pod traffic needs it"),
+            )
+        }),
+    }
+}
+
+/// What one cross-Node route reconcile must do (fleetr-runtime#38).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NodeRoutePlan {
+    install: Vec<(Ipv4Net, Ipv4Addr)>,
+    withdraw: Vec<(Ipv4Net, Ipv4Addr)>,
+    /// Desired routes not installed (off-link peer, operator conflict,
+    /// unusable gateway/slice), each naming the peer slice and why. The
+    /// agent logs these every tick: unreachable, never a silent black hole.
+    warnings: Vec<String>,
+}
+
+/// Diff `desired` (peer slice -> peer host address) against the kernel's
+/// main table. Pure: `connected` is this host's directly connected
+/// subnets (interface addresses, bridge excluded), the on-link check the
+/// design requires before netlink would reject an off-link gateway
+/// obscurely. Only protocol-[`NODE_ROUTE_PROTOCOL`] routes inside
+/// `pod_cidr` are ever withdrawn; a desired destination already routed
+/// by someone else is a conflict to log, never to overwrite. A desired
+/// slice that cannot be installed keeps any existing fleetr route (the
+/// last known good next hop) rather than flapping.
+fn node_route_plan(
+    current: &[netlink::RouteInfo],
+    desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
+    pod_cidr: Ipv4Net,
+    connected: &[Ipv4Net],
+    keep: &BTreeSet<Ipv4Net>,
+) -> NodeRoutePlan {
+    let mut plan = NodeRoutePlan::default();
+    for (slice, gateway) in desired {
+        let slice = Ipv4Net {
+            addr: slice.network(),
+            prefix_len: slice.prefix_len,
+        };
+        if slice.prefix_len < pod_cidr.prefix_len || !pod_cidr.contains(slice.network()) {
+            plan.warnings.push(format!(
+                "peer slice {slice} is not inside Pod CIDR {pod_cidr}; no route installed"
+            ));
+            continue;
+        }
+        if gateway.is_unspecified()
+            || gateway.is_loopback()
+            || gateway.is_multicast()
+            || pod_cidr.contains(*gateway)
+        {
+            plan.warnings.push(format!(
+                "peer slice {slice} has unusable host address {gateway}; no route installed"
+            ));
+            continue;
+        }
+        if !connected.iter().any(|net| net.contains(*gateway)) {
+            plan.warnings.push(format!(
+                "peer slice {slice} via {gateway}: host address is not on-link                  (connected: {}); on-link Node host addresses are required,                  no route installed",
+                connected
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            continue;
+        }
+        match current
+            .iter()
+            .find(|r| r.dst == slice.network() && r.prefix_len == slice.prefix_len)
+        {
+            Some(r) if r.protocol != NODE_ROUTE_PROTOCOL => {
+                plan.warnings.push(format!(
+                    "peer slice {slice} already has a route via {:?} with protocol {};                      not overwriting an operator route",
+                    r.gateway, r.protocol
+                ));
+            }
+            Some(r) if r.gateway == Some(*gateway) => {}
+            _ => plan.install.push((slice, *gateway)),
+        }
+    }
+    for r in current {
+        if r.protocol != NODE_ROUTE_PROTOCOL || r.prefix_len < pod_cidr.prefix_len {
+            continue;
+        }
+        let dst = Ipv4Net {
+            addr: r.dst,
+            prefix_len: r.prefix_len,
+        };
+        if !pod_cidr.contains(r.dst) {
+            continue;
+        }
+        if desired
+            .keys()
+            .any(|s| s.network() == r.dst && s.prefix_len == r.prefix_len)
+            || keep
+                .iter()
+                .any(|s| s.network() == r.dst && s.prefix_len == r.prefix_len)
+        {
+            continue;
+        }
+        if let Some(gateway) = r.gateway {
+            plan.withdraw.push((dst, gateway));
+        }
+    }
+    plan
+}
+
 impl Runtime {
     /// A runtime keeping per-container files under `state_dir`. Detects the
     /// cgroup layout and whether overlayfs can actually be used with
@@ -937,6 +1053,84 @@ impl Runtime {
             }
         }
         Ok(added)
+    }
+
+    /// Reconcile cross-Node Pod routes (fleetr-runtime#38, design in
+    /// fleetr `docs/cross-node-networking.md`): one route per peer Node
+    /// slice in `desired` via that Node's host address, tagged
+    /// [`NODE_ROUTE_PROTOCOL`], plus IPv4 forwarding so packets between
+    /// the LAN interface and the bridge are forwarded. Idempotent and
+    /// derived from the kernel table each call, so an agent restart
+    /// needs no special case. Stale fleetr routes inside `pod_cidr`
+    /// (a deleted Node) are withdrawn; operator routes are never
+    /// touched. Returns warnings for desired routes that could not be
+    /// installed (off-link peer, operator conflict); the caller logs
+    /// them every tick. Slices in `keep` (a duplicate slice claim, see
+    /// the design) are neither installed nor withdrawn. `ip_forward`
+    /// is only ever set to 1, never back
+    /// to 0: it is host-global and adopted Pods keep running across
+    /// agent restarts.
+    pub fn sync_node_routes(
+        &self,
+        desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
+        pod_cidr: Ipv4Net,
+        keep: &BTreeSet<Ipv4Net>,
+    ) -> io::Result<Vec<String>> {
+        enable_ip_forward()?;
+        let bridge_index = netlink::list_links()?
+            .into_iter()
+            .find(|l| l.name == BRIDGE_NAME)
+            .map(|l| l.index);
+        // Directly connected subnets for the on-link check, bridge
+        // excluded: a peer address inside our own slice is not on-link
+        // in any useful sense (and is rejected as inside the Pod CIDR).
+        let connected: Vec<Ipv4Net> = netlink::list_addrs()?
+            .into_iter()
+            .filter(|a| Some(a.ifindex) != bridge_index && !a.addr.is_loopback())
+            .filter_map(|a| Ipv4Net::new(a.addr, a.prefix_len))
+            .map(|net| Ipv4Net {
+                addr: net.network(),
+                prefix_len: net.prefix_len,
+            })
+            .collect();
+        let plan = node_route_plan(
+            &netlink::list_routes()?,
+            desired,
+            pod_cidr,
+            &connected,
+            keep,
+        );
+        for (slice, gateway) in &plan.withdraw {
+            match netlink::delete_route(
+                slice.network(),
+                slice.prefix_len,
+                *gateway,
+                NODE_ROUTE_PROTOCOL,
+            ) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for (slice, gateway) in &plan.install {
+            netlink::replace_route(
+                slice.network(),
+                slice.prefix_len,
+                *gateway,
+                NODE_ROUTE_PROTOCOL,
+            )?;
+        }
+        Ok(plan.warnings)
+    }
+
+    /// This host's IPv4 interface addresses with prefix lengths, for the
+    /// agent to verify a `--node-address` is really assigned here before
+    /// registering it as the next hop for its slice (fleetr#132).
+    pub fn local_ipv4_addrs(&self) -> io::Result<Vec<(Ipv4Addr, u8)>> {
+        Ok(netlink::list_addrs()?
+            .into_iter()
+            .map(|a| (a.addr, a.prefix_len))
+            .collect())
     }
 
     /// Start container `id`. Fails with `AlreadyExists` if `id` is present,
@@ -2421,6 +2615,7 @@ mod tests {
             oif,
             gateway: None,
             table,
+            protocol: 0,
         };
         // Clean host: LAN address, default route, local-table entry.
         assert_eq!(
@@ -2450,6 +2645,136 @@ mod tests {
         assert_eq!(
             slice_overlap(slice, None, &[], &[route("192.168.0.0", 16, Some(2), 254)]),
             None
+        );
+    }
+
+    #[test]
+    fn node_route_plan_installs_withdraws_and_refuses() {
+        let pod_cidr: Ipv4Net = "10.244.0.0/16".parse().unwrap();
+        let connected: Vec<Ipv4Net> = vec!["192.168.1.0/24".parse().unwrap()];
+        let route = |dst: &str, gw: Option<&str>, protocol: u8| netlink::RouteInfo {
+            dst: dst.parse().unwrap(),
+            prefix_len: 24,
+            oif: Some(2),
+            gateway: gw.map(|g| g.parse().unwrap()),
+            table: 254,
+            protocol,
+        };
+        let desired: BTreeMap<Ipv4Net, Ipv4Addr> = [
+            (
+                "10.244.1.0/24".parse().unwrap(),
+                "192.168.1.11".parse().unwrap(),
+            ),
+            (
+                "10.244.2.0/24".parse().unwrap(),
+                "192.168.1.12".parse().unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        // Join: both missing -> install both, no warnings.
+        let plan = node_route_plan(&[], &desired, pod_cidr, &connected, &BTreeSet::new());
+        assert_eq!(plan.install.len(), 2, "{plan:?}");
+        assert!(
+            plan.withdraw.is_empty() && plan.warnings.is_empty(),
+            "{plan:?}"
+        );
+        // Converged: exact fleetr routes -> no-op (restart idempotence).
+        let current = vec![
+            route("10.244.1.0", Some("192.168.1.11"), NODE_ROUTE_PROTOCOL),
+            route("10.244.2.0", Some("192.168.1.12"), NODE_ROUTE_PROTOCOL),
+        ];
+        assert_eq!(
+            node_route_plan(&current, &desired, pod_cidr, &connected, &BTreeSet::new()),
+            NodeRoutePlan::default()
+        );
+        // Address change: replace the one next hop.
+        let mut moved = desired.clone();
+        moved.insert(
+            "10.244.1.0/24".parse().unwrap(),
+            "192.168.1.21".parse().unwrap(),
+        );
+        let plan = node_route_plan(&current, &moved, pod_cidr, &connected, &BTreeSet::new());
+        assert_eq!(
+            plan.install,
+            vec![(
+                "10.244.1.0/24".parse().unwrap(),
+                "192.168.1.21".parse().unwrap()
+            )]
+        );
+        assert!(plan.withdraw.is_empty(), "{plan:?}");
+        // Node deleted: its fleetr route is withdrawn; an operator route
+        // and a fleetr route outside the Pod CIDR are never touched.
+        let current = vec![
+            route("10.244.1.0", Some("192.168.1.11"), NODE_ROUTE_PROTOCOL),
+            route("10.244.9.0", Some("192.168.1.19"), 4),
+            route("10.99.0.0", Some("192.168.1.19"), NODE_ROUTE_PROTOCOL),
+        ];
+        let plan = node_route_plan(
+            &current,
+            &BTreeMap::new(),
+            pod_cidr,
+            &connected,
+            &BTreeSet::new(),
+        );
+        assert_eq!(
+            plan.withdraw,
+            vec![(
+                "10.244.1.0/24".parse().unwrap(),
+                "192.168.1.11".parse().unwrap()
+            )]
+        );
+        // A kept slice (duplicate claim) is not withdrawn either.
+        let keep: BTreeSet<Ipv4Net> = ["10.244.1.0/24".parse().unwrap()].into_iter().collect();
+        let plan = node_route_plan(&current, &BTreeMap::new(), pod_cidr, &connected, &keep);
+        assert!(plan.withdraw.is_empty(), "{plan:?}");
+        // Off-link peer: no install, warning names the requirement, and an
+        // existing fleetr route for the slice is kept, not withdrawn.
+        let off_link: BTreeMap<Ipv4Net, Ipv4Addr> = [(
+            "10.244.1.0/24".parse().unwrap(),
+            "172.16.0.11".parse().unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        let plan = node_route_plan(
+            &current[..1],
+            &off_link,
+            pod_cidr,
+            &connected,
+            &BTreeSet::new(),
+        );
+        assert!(
+            plan.install.is_empty() && plan.withdraw.is_empty(),
+            "{plan:?}"
+        );
+        assert!(plan.warnings[0].contains("not on-link"), "{plan:?}");
+        // Operator conflict: never overwritten.
+        let plan = node_route_plan(
+            &[route("10.244.1.0", Some("192.168.1.99"), 4)],
+            &desired,
+            pod_cidr,
+            &connected,
+            &BTreeSet::new(),
+        );
+        assert_eq!(plan.install.len(), 1, "{plan:?}"); // only .2
+        assert!(plan.warnings[0].contains("operator"), "{plan:?}");
+        // Gateway inside the Pod CIDR and slice outside it are refused.
+        let bad: BTreeMap<Ipv4Net, Ipv4Addr> = [
+            (
+                "10.244.1.0/24".parse().unwrap(),
+                "10.244.1.1".parse().unwrap(),
+            ),
+            (
+                "10.99.0.0/24".parse().unwrap(),
+                "192.168.1.11".parse().unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let plan = node_route_plan(&[], &bad, pod_cidr, &connected, &BTreeSet::new());
+        assert!(
+            plan.install.is_empty() && plan.warnings.len() == 2,
+            "{plan:?}"
         );
     }
 
@@ -2874,5 +3199,399 @@ mod tests {
         assert!(e.to_string().contains("/var/lib/fleetr"), "{e}");
         let e = decode_child_error(&r, Path::new("/var/lib/fleetr"), RootfsMode::Copy);
         assert!(!e.to_string().contains("/var/lib/fleetr"), "{e}");
+    }
+
+    /// fleetr-runtime#38 acceptance, privileged: two network namespaces
+    /// act as Nodes on a shared LAN bridge (the topology
+    /// docs/cross-node-networking.md prescribes for CI). Each Node
+    /// ensures its bridge, syncs the peer slice route via the peer host
+    /// address, and runs a real Pod (per-Pod netns via the runtime);
+    /// Pod-to-Pod TCP works both directions with the real Pod source IP,
+    /// and withdrawing the route (Node deleted) makes the peer slice
+    /// unreachable. Gated on `FLEETR_REQUIRE_CROSS_NODE` like the bridge
+    /// workflow (skip = failure there): forking Node children from a
+    /// parallel test process is only sound single-threaded, which the
+    /// workflow guarantees with `--test-threads=1`.
+    #[test]
+    fn cross_node_pod_routes_end_to_end() {
+        if std::env::var_os("FLEETR_REQUIRE_CROSS_NODE").is_none() {
+            eprintln!("skipping cross-Node test: FLEETR_REQUIRE_CROSS_NODE not set");
+            return;
+        }
+        // SAFETY: plain syscall without arguments.
+        assert_eq!(unsafe { libc::geteuid() }, 0, "cross-Node test needs root");
+
+        // Static workload: listen once (printing the peer address, which
+        // proves no NAT rewrote the Pod source) or connect once.
+        let dir = adoption_state_dir("cross-node");
+        let rootfs = dir.join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        let src = dir.join("w.rs");
+        std::fs::write(
+            &src,
+            r#"
+use std::io::{Read, Write};
+fn main() {
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    if arg == "listen" {
+        let listener = std::net::TcpListener::bind("0.0.0.0:8080").unwrap();
+        println!("listening");
+        std::io::stdout().flush().unwrap();
+        let (mut stream, peer) = listener.accept().unwrap();
+        println!("peer {}", peer.ip());
+        std::io::stdout().flush().unwrap();
+        let _ = stream.write_all(b"hello\n");
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    } else if let Some(target) = arg.strip_prefix("connect:") {
+        let addr: std::net::SocketAddr = target.parse().unwrap();
+        match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(3)) {
+            Ok(mut stream) => {
+                let mut buf = String::new();
+                let _ = stream.read_to_string(&mut buf);
+                println!("connected got={}", buf.trim());
+            }
+            Err(e) => println!("connect-failed {e}"),
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let out = std::process::Command::new(rustc)
+            .args(["-O", "-C", "target-feature=+crt-static", "-o"])
+            .arg(rootfs.join("w"))
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        struct NodeChild {
+            pid: i32,
+            cmd: i32,
+            resp: i32,
+        }
+        impl NodeChild {
+            fn send(&self, byte: u8) -> u8 {
+                // SAFETY: cmd/resp are live pipe fds owned by this struct.
+                unsafe {
+                    assert_eq!(libc::write(self.cmd, &byte as *const u8 as *const _, 1), 1);
+                    let mut buf = [0u8; 1];
+                    let n = libc::read(self.resp, buf.as_mut_ptr() as *mut _, 1);
+                    assert_eq!(n, 1, "node child closed its response pipe");
+                    buf[0]
+                }
+            }
+        }
+        impl Drop for NodeChild {
+            fn drop(&mut self) {
+                // SAFETY: pid is our forked child; kill and reap it.
+                unsafe {
+                    libc::kill(self.pid, libc::SIGKILL);
+                    let mut status = 0;
+                    libc::waitpid(self.pid, &mut status, 0);
+                    libc::close(self.cmd);
+                    libc::close(self.resp);
+                }
+            }
+        }
+
+        // Node child body; never returns.
+        #[allow(clippy::too_many_arguments)]
+        fn node_child(
+            lan_peer: &str,
+            host_addr: &str,
+            slice: &str,
+            gateway: &str,
+            pod_ip: &str,
+            remote_slice: &str,
+            remote_host: &str,
+            remote_pod: &str,
+            rootfs: &Path,
+            state_dir: &Path,
+            cmd: i32,
+            resp: i32,
+        ) -> ! {
+            let write_byte = |b: u8| {
+                // SAFETY: resp is a live pipe fd.
+                unsafe { libc::write(resp, &b as *const u8 as *const _, 1) };
+            };
+            let read_byte = || -> u8 {
+                let mut buf = [0u8; 1];
+                // SAFETY: cmd is a live pipe fd.
+                let n = unsafe { libc::read(cmd, buf.as_mut_ptr() as *mut _, 1) };
+                if n != 1 {
+                    // SAFETY: parent is gone; exit without destructors.
+                    unsafe { libc::_exit(2) };
+                }
+                buf[0]
+            };
+            let fail = |what: &str, e: &dyn std::fmt::Display| -> ! {
+                eprintln!("cross-node child {slice}: {what}: {e}");
+                write_byte(b'E');
+                // SAFETY: exit without running destructors after fork.
+                unsafe { libc::_exit(1) }
+            };
+            // SAFETY: single-threaded child after fork (workflow runs
+            // --test-threads=1); unshare into this Node's netns.
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                fail("unshare netns", &io::Error::last_os_error());
+            }
+            write_byte(b'r');
+            if read_byte() != b'g' {
+                fail("handshake", &"expected go");
+            }
+            let setup = (|| -> io::Result<Runtime> {
+                netlink::rename_link(lan_peer, "lan0")?;
+                netlink::add_addr("lan0", host_addr.parse().unwrap(), 24)?;
+                netlink::set_link_up("lan0")?;
+                netlink::set_link_up("lo")?;
+                let rt = Runtime::new(state_dir)?;
+                rt.ensure_bridge(slice.parse().unwrap(), gateway.parse().unwrap(), 1500)?;
+                let desired: BTreeMap<Ipv4Net, Ipv4Addr> =
+                    [(remote_slice.parse().unwrap(), remote_host.parse().unwrap())]
+                        .into_iter()
+                        .collect();
+                let warnings = rt.sync_node_routes(
+                    &desired,
+                    "10.244.0.0/16".parse().unwrap(),
+                    &BTreeSet::new(),
+                )?;
+                if !warnings.is_empty() {
+                    return Err(io::Error::other(warnings.join("; ")));
+                }
+                // Idempotent: a second sync (agent restart tick) is a no-op.
+                let warnings = rt.sync_node_routes(
+                    &desired,
+                    "10.244.0.0/16".parse().unwrap(),
+                    &BTreeSet::new(),
+                )?;
+                if !warnings.is_empty() {
+                    return Err(io::Error::other(warnings.join("; ")));
+                }
+                Ok(rt)
+            })();
+            let mut rt = match setup {
+                Ok(rt) => rt,
+                Err(e) => fail("setup", &e),
+            };
+            write_byte(b'R');
+            let pod_spec = |arg: String| Spec {
+                rootfs: rootfs.to_path_buf(),
+                args: vec!["/w".into(), arg],
+                network: Network::New {
+                    ip: pod_ip.parse().unwrap(),
+                    gateway: gateway.parse().unwrap(),
+                    prefix_len: 24,
+                    mtu: 1500,
+                },
+                pod: Some("pod".into()),
+                container: Some("main".into()),
+                ..Default::default()
+            };
+            let wait_log = |rt: &Runtime, needle: &str| -> bool {
+                let Some(path) = rt.log_path("pod.main") else {
+                    return false;
+                };
+                for _ in 0..100 {
+                    if std::fs::read_to_string(&path)
+                        .map(|log| log.contains(needle))
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                false
+            };
+            loop {
+                match read_byte() {
+                    b'L' => {
+                        if let Err(e) = rt.start("pod.main", &pod_spec("listen".into())) {
+                            fail("start listener pod", &e);
+                        }
+                        write_byte(if wait_log(&rt, "listening") {
+                            b'l'
+                        } else {
+                            b'E'
+                        });
+                    }
+                    b'C' => {
+                        if let Err(e) =
+                            rt.start("pod.main", &pod_spec(format!("connect:{remote_pod}:8080")))
+                        {
+                            fail("start connect pod", &e);
+                        }
+                        let connected = wait_log(&rt, "connected got=hello");
+                        let failed = !connected && wait_log(&rt, "connect-failed");
+                        write_byte(if connected {
+                            b'y'
+                        } else if failed {
+                            b'n'
+                        } else {
+                            b'E'
+                        });
+                    }
+                    b'P' => {
+                        let seen = wait_log(&rt, &format!("peer {remote_pod}"));
+                        write_byte(if seen { b'y' } else { b'n' });
+                    }
+                    b'S' => {
+                        let _ = rt.stop("pod.main", Duration::from_secs(2));
+                        write_byte(b's');
+                    }
+                    b'W' => {
+                        match rt.sync_node_routes(
+                            &BTreeMap::new(),
+                            "10.244.0.0/16".parse().unwrap(),
+                            &BTreeSet::new(),
+                        ) {
+                            Ok(w) if w.is_empty() => write_byte(b'w'),
+                            Ok(w) => fail("withdraw warnings", &w.join("; ")),
+                            Err(e) => fail("withdraw", &e),
+                        }
+                    }
+                    _ => {
+                        // SAFETY: exit without destructors after fork.
+                        unsafe { libc::_exit(0) }
+                    }
+                }
+            }
+        }
+
+        // LAN bridge in this (parent) netns; Node host veths attach here.
+        let lan = "flanbr38";
+        for name in [lan, "flana", "flanb"] {
+            let _ = netlink::delete_link(name);
+        }
+        netlink::create_bridge(lan).expect("create LAN bridge");
+        netlink::add_addr(lan, "192.168.99.1".parse().unwrap(), 24).unwrap();
+        netlink::set_link_up(lan).unwrap();
+        let lan_index = netlink::list_links()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == lan)
+            .unwrap()
+            .index;
+
+        let spawn = |tag: &str,
+                     host: &str,
+                     slice: &str,
+                     gateway: &str,
+                     pod_ip: &str,
+                     remote_slice: &str,
+                     remote_host: &str,
+                     remote_pod: &str|
+         -> NodeChild {
+            let host_veth = format!("flan{tag}");
+            let peer = format!("flan0{tag}");
+            netlink::create_veth(&host_veth, &peer).unwrap();
+            netlink::set_master(&host_veth, lan_index).unwrap();
+            netlink::set_link_up(&host_veth).unwrap();
+            let mut cmd_pipe = [0i32; 2];
+            let mut resp_pipe = [0i32; 2];
+            // SAFETY: pipe() fills both arrays on success.
+            unsafe {
+                assert_eq!(libc::pipe(cmd_pipe.as_mut_ptr()), 0);
+                assert_eq!(libc::pipe(resp_pipe.as_mut_ptr()), 0);
+            }
+            // SAFETY: fork; the child runs node_child and never returns,
+            // the parent keeps the pipe ends it owns.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork node child");
+            if pid == 0 {
+                // SAFETY: closing the parent's ends in the child.
+                unsafe {
+                    libc::close(cmd_pipe[1]);
+                    libc::close(resp_pipe[0]);
+                }
+                node_child(
+                    &peer,
+                    host,
+                    slice,
+                    gateway,
+                    pod_ip,
+                    remote_slice,
+                    remote_host,
+                    remote_pod,
+                    &rootfs,
+                    &dir.join(format!("state-{tag}")),
+                    cmd_pipe[0],
+                    resp_pipe[1],
+                );
+            }
+            // SAFETY: closing the child's ends in the parent.
+            unsafe {
+                libc::close(cmd_pipe[0]);
+                libc::close(resp_pipe[1]);
+            }
+            let child = NodeChild {
+                pid,
+                cmd: cmd_pipe[1],
+                resp: resp_pipe[0],
+            };
+            // Wait for the child's netns, move its LAN peer in, release it.
+            let mut buf = [0u8; 1];
+            // SAFETY: resp is a live pipe fd.
+            assert_eq!(
+                unsafe { libc::read(child.resp, buf.as_mut_ptr() as *mut _, 1) },
+                1
+            );
+            assert_eq!(buf[0], b'r');
+            netlink::move_to_netns(&peer, pid).unwrap();
+            assert_eq!(child.send(b'g'), b'R', "node {tag} setup");
+            child
+        };
+
+        let a = spawn(
+            "a",
+            "192.168.99.11",
+            "10.244.38.0/24",
+            "10.244.38.1",
+            "10.244.38.2",
+            "10.244.39.0/24",
+            "192.168.99.12",
+            "10.244.39.2",
+        );
+        let b = spawn(
+            "b",
+            "192.168.99.12",
+            "10.244.39.0/24",
+            "10.244.39.1",
+            "10.244.39.2",
+            "10.244.38.0/24",
+            "192.168.99.11",
+            "10.244.38.2",
+        );
+
+        // Pod A -> Pod B, real Pod source IP preserved (no NAT).
+        assert_eq!(b.send(b'L'), b'l');
+        assert_eq!(a.send(b'C'), b'y', "Pod A reaches Pod B cross-Node");
+        assert_eq!(b.send(b'P'), b'y', "Pod B sees Pod A's real IP");
+        assert_eq!(a.send(b'S'), b's');
+        assert_eq!(b.send(b'S'), b's');
+        // Pod B -> Pod A (the mirror route + forwarding).
+        assert_eq!(a.send(b'L'), b'l');
+        assert_eq!(b.send(b'C'), b'y', "Pod B reaches Pod A cross-Node");
+        assert_eq!(a.send(b'P'), b'y', "Pod A sees Pod B's real IP");
+        assert_eq!(a.send(b'S'), b's');
+        assert_eq!(b.send(b'S'), b's');
+        // Node B deleted: A withdraws its route; the slice is unreachable.
+        assert_eq!(a.send(b'W'), b'w');
+        assert_eq!(b.send(b'L'), b'l');
+        assert_eq!(a.send(b'C'), b'n', "withdrawn route: Pod B unreachable");
+        assert_eq!(a.send(b'S'), b's');
+        assert_eq!(b.send(b'S'), b's');
+
+        drop(a);
+        drop(b);
+        for name in ["flana", "flanb", lan] {
+            let _ = netlink::delete_link(name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -39,7 +39,10 @@
 //! the container records: see [`ipam`] and
 //! `Runtime::record_allocations`. Service cluster IPs are held as `/32`
 //! addresses on the bridge by `Runtime::sync_cluster_ips`, so the
-//! agent's userspace proxy can listen on them (fleetr#121). When
+//! agent's userspace proxy can listen on them (fleetr#121). Cross-Node Pod
+//! routes (one per peer Node slice, via its host address, protocol
+//! [`NODE_ROUTE_PROTOCOL`]) are reconciled by `Runtime::sync_node_routes`
+//! (fleetr-runtime#38). When
 //! [`Spec::dns_server`] is set (the agent passes the bridge gateway for
 //! non-`hostNetwork` Pods), the runtime writes `/etc/resolv.conf` into
 //! the container's own writable rootfs before releasing the child, so
@@ -75,8 +78,14 @@ pub use stub::Runtime;
 /// runtime; removing it is an operator action on a drained Node.
 pub const BRIDGE_NAME: &str = "fleetr0";
 
+/// rtnetlink protocol marking routes fleetr installed for cross-Node Pod
+/// networking (docs/cross-node-networking.md in fleetr, fleetr#132): 196 is
+/// unassigned in the kernel's `rt_prot` space. Reconciliation only ever
+/// withdraws routes carrying it, never an operator's.
+pub const NODE_ROUTE_PROTOCOL: u8 = 196;
+
 /// An IPv4 CIDR range, e.g. a Node's Pod slice `10.244.3.0/24`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ipv4Net {
     pub addr: Ipv4Addr,
     pub prefix_len: u8,
