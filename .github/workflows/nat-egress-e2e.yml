@@ -30,6 +30,37 @@ jobs:
           grep -E '^CONFIG_(NF_TABLES|NFT_MASQ|NFT_CT)=' "/boot/config-$(uname -r)" || true
           sysctl net.ipv4.ip_forward || true
           nft --version || true
+          lsmod | grep -E '^(nf_tables|nft_|nf_nat|nf_conntrack)' || true
+      # fleetr-runtime#44 diagnosis + setup: the test's Node child
+      # creates the table inside a fresh non-init netns, where the
+      # kernel does not autoload nftables modules (the first dispatch
+      # failed the whole batch with EOPNOTSUPP). Probe the same pieces
+      # with nft in a scratch netns first (non-fatal, evidence in the
+      # log), then load the modules in the init netns, as a real Node
+      # host would have them loaded before the agent starts.
+      - name: Probe nftables in a scratch netns, then load modules
+        run: |
+          sudo ip netns add fleetr-nat-probe || true
+          for cmd in \
+            "add table ip fleetrprobe" \
+            "add chain ip fleetrprobe postrouting { type nat hook postrouting priority srcnat; }" \
+            "add rule ip fleetrprobe postrouting masquerade" \
+            "add chain ip fleetrprobe forward { type filter hook forward priority filter; }" \
+            "add rule ip fleetrprobe forward ct state established,related accept" \
+            "add rule ip fleetrprobe forward iifname \"fleetr0\" accept" \
+          ; do
+            if sudo ip netns exec fleetr-nat-probe nft $cmd; then
+              echo "probe ok: nft $cmd"
+            else
+              echo "probe FAILED: nft $cmd"
+            fi
+          done
+          sudo ip netns del fleetr-nat-probe || true
+          lsmod | grep -E '^(nf_tables|nft_|nf_nat|nf_conntrack)' || true
+          for mod in nf_tables_ipv4 nft_ct nft_masq nf_nat; do
+            sudo modprobe "$mod" && echo "loaded $mod" || echo "modprobe $mod failed"
+          done
+          lsmod | grep -E '^(nf_tables|nft_|nf_nat|nf_conntrack)' || true
       - name: Build test binary
         run: cargo test --lib --no-run
       - name: Run NAT egress e2e as root (skip = failure)
