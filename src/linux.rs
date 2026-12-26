@@ -1715,6 +1715,15 @@ impl Runtime {
         Ok(out)
     }
 
+    /// Current cgroup usage of container `id` (fleetr#146), or `None`
+    /// when the container is unknown. Individual fields are `None`
+    /// when unavailable (missing data is a gap, not a zero).
+    pub fn stats(&self, id: &str) -> Option<cgroup::Stats> {
+        self.containers
+            .contains_key(id)
+            .then(|| self.layout.stats(CGROUP_PARENT, id))
+    }
+
     /// The file holding the container's stdout and stderr.
     pub fn log_path(&self, id: &str) -> Option<PathBuf> {
         self.containers.get(id).map(|c| c.dir.join("log"))

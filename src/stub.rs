@@ -8,7 +8,7 @@
 //! and `log_path`/`spec` return `None`. No panics, no `todo!()`.
 
 use crate::ipam;
-use crate::{unsupported_start_error, Info, Ipv4Net, Layout, RootfsMode, Spec};
+use crate::{unsupported_start_error, Info, Ipv4Net, Layout, RootfsMode, Spec, Stats};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -108,6 +108,11 @@ impl Runtime {
         Vec::new()
     }
 
+    /// Always `None`: nothing ever started, so no usage exists.
+    pub fn stats(&self, _id: &str) -> Option<Stats> {
+        None
+    }
+
     /// Always `None`.
     pub fn log_path(&self, _id: &str) -> Option<PathBuf> {
         None
@@ -149,6 +154,7 @@ mod tests {
         assert!(rt.list().is_empty());
         assert_eq!(rt.record_allocations().unwrap(), Vec::new());
         assert_eq!(rt.log_path("web"), None);
+        assert_eq!(rt.stats("web"), None);
         assert_eq!(rt.spec("web"), None);
 
         let spec = Spec {

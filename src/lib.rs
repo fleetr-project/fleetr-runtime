@@ -58,7 +58,7 @@ pub mod ipam;
 pub mod oci;
 pub mod registry;
 
-pub use cgroup::{Layout, Limits};
+pub use cgroup::{Layout, Limits, Stats};
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
