@@ -337,11 +337,11 @@ fn chain_msg(chain: &ChainPlan, seq: u32) -> Vec<u8> {
     m.attr_str(NFTA_CHAIN_TABLE, TABLE_NAME);
     m.attr_str(NFTA_CHAIN_NAME, chain.name);
     let hook = m.nested_start(NFTA_CHAIN_HOOK);
-    m.attr_u32(NFTA_HOOK_HOOKNUM, chain.hook);
-    m.attr_u32(NFTA_HOOK_PRIORITY, chain.priority as u32);
+    m.attr_be32(NFTA_HOOK_HOOKNUM, chain.hook);
+    m.attr_be32(NFTA_HOOK_PRIORITY, chain.priority as u32);
     m.nested_end(hook);
     m.attr_str(NFTA_CHAIN_TYPE, chain.chain_type);
-    m.attr_u32(NFTA_CHAIN_POLICY, NF_ACCEPT as u32);
+    m.attr_be32(NFTA_CHAIN_POLICY, NF_ACCEPT as u32);
     m.finish()
 }
 
@@ -373,18 +373,18 @@ fn encode_expr(m: &mut Msg, expr: &Expr) {
         } => {
             // payload load reg1 = network header [offset..offset+4]
             expr_elem(m, "payload", |d| {
-                d.attr_u32(NFTA_PAYLOAD_DREG, NFT_REG_1);
-                d.attr_u32(NFTA_PAYLOAD_BASE, NFT_PAYLOAD_NETWORK_HEADER);
-                d.attr_u32(NFTA_PAYLOAD_OFFSET, *offset);
-                d.attr_u32(NFTA_PAYLOAD_LEN, 4);
+                d.attr_be32(NFTA_PAYLOAD_DREG, NFT_REG_1);
+                d.attr_be32(NFTA_PAYLOAD_BASE, NFT_PAYLOAD_NETWORK_HEADER);
+                d.attr_be32(NFTA_PAYLOAD_OFFSET, *offset);
+                d.attr_be32(NFTA_PAYLOAD_LEN, 4);
             });
             // bitwise reg1 &= mask (address bytes in network order,
             // matching the payload load)
             let mask = mask_octets(net.prefix_len);
             expr_elem(m, "bitwise", |d| {
-                d.attr_u32(NFTA_BITWISE_SREG, NFT_REG_1);
-                d.attr_u32(NFTA_BITWISE_DREG, NFT_REG_1);
-                d.attr_u32(NFTA_BITWISE_LEN, 4);
+                d.attr_be32(NFTA_BITWISE_SREG, NFT_REG_1);
+                d.attr_be32(NFTA_BITWISE_DREG, NFT_REG_1);
+                d.attr_be32(NFTA_BITWISE_LEN, 4);
                 let mask_attr = d.nested_start(NFTA_BITWISE_MASK);
                 d.attr(NFTA_DATA_VALUE, &mask);
                 d.nested_end(mask_attr);
@@ -394,8 +394,8 @@ fn encode_expr(m: &mut Msg, expr: &Expr) {
             });
             // cmp reg1 ==|!= network address
             expr_elem(m, "cmp", |d| {
-                d.attr_u32(NFTA_CMP_SREG, NFT_REG_1);
-                d.attr_u32(NFTA_CMP_OP, if *negated { NFT_CMP_NEQ } else { NFT_CMP_EQ });
+                d.attr_be32(NFTA_CMP_SREG, NFT_REG_1);
+                d.attr_be32(NFTA_CMP_OP, if *negated { NFT_CMP_NEQ } else { NFT_CMP_EQ });
                 let data = d.nested_start(NFTA_CMP_DATA);
                 d.attr(NFTA_DATA_VALUE, &net.network().octets());
                 d.nested_end(data);
@@ -403,8 +403,8 @@ fn encode_expr(m: &mut Msg, expr: &Expr) {
         }
         Expr::IfName { key, name } => {
             expr_elem(m, "meta", |d| {
-                d.attr_u32(NFTA_META_DREG, NFT_REG_1);
-                d.attr_u32(NFTA_META_KEY, *key);
+                d.attr_be32(NFTA_META_DREG, NFT_REG_1);
+                d.attr_be32(NFTA_META_KEY, *key);
             });
             // The meta register holds the name in a fixed IFNAMSIZ
             // field, zero-padded; the compare must cover all of it or
@@ -412,8 +412,8 @@ fn encode_expr(m: &mut Msg, expr: &Expr) {
             let mut padded = [0u8; IFNAMSIZ];
             padded[..name.len()].copy_from_slice(name.as_bytes());
             expr_elem(m, "cmp", |d| {
-                d.attr_u32(NFTA_CMP_SREG, NFT_REG_1);
-                d.attr_u32(NFTA_CMP_OP, NFT_CMP_EQ);
+                d.attr_be32(NFTA_CMP_SREG, NFT_REG_1);
+                d.attr_be32(NFTA_CMP_OP, NFT_CMP_EQ);
                 let data = d.nested_start(NFTA_CMP_DATA);
                 d.attr(NFTA_DATA_VALUE, &padded);
                 d.nested_end(data);
@@ -421,15 +421,15 @@ fn encode_expr(m: &mut Msg, expr: &Expr) {
         }
         Expr::CtEstablishedRelated => {
             expr_elem(m, "ct", |d| {
-                d.attr_u32(NFTA_CT_DREG, NFT_REG_1);
-                d.attr_u32(NFTA_CT_KEY, NFT_CT_STATE);
+                d.attr_be32(NFTA_CT_DREG, NFT_REG_1);
+                d.attr_be32(NFTA_CT_KEY, NFT_CT_STATE);
             });
             // reg1 &= established|related; cmp != 0. The ct register
             // is a host-endian u32, unlike the payload bytes above.
             expr_elem(m, "bitwise", |d| {
-                d.attr_u32(NFTA_BITWISE_SREG, NFT_REG_1);
-                d.attr_u32(NFTA_BITWISE_DREG, NFT_REG_1);
-                d.attr_u32(NFTA_BITWISE_LEN, 4);
+                d.attr_be32(NFTA_BITWISE_SREG, NFT_REG_1);
+                d.attr_be32(NFTA_BITWISE_DREG, NFT_REG_1);
+                d.attr_be32(NFTA_BITWISE_LEN, 4);
                 let mask_attr = d.nested_start(NFTA_BITWISE_MASK);
                 d.attr(NFTA_DATA_VALUE, &CT_STATE_ESTABLISHED_RELATED.to_ne_bytes());
                 d.nested_end(mask_attr);
@@ -438,8 +438,8 @@ fn encode_expr(m: &mut Msg, expr: &Expr) {
                 d.nested_end(xor_attr);
             });
             expr_elem(m, "cmp", |d| {
-                d.attr_u32(NFTA_CMP_SREG, NFT_REG_1);
-                d.attr_u32(NFTA_CMP_OP, NFT_CMP_NEQ);
+                d.attr_be32(NFTA_CMP_SREG, NFT_REG_1);
+                d.attr_be32(NFTA_CMP_OP, NFT_CMP_NEQ);
                 let data = d.nested_start(NFTA_CMP_DATA);
                 d.attr(NFTA_DATA_VALUE, &0u32.to_ne_bytes());
                 d.nested_end(data);
@@ -447,10 +447,10 @@ fn encode_expr(m: &mut Msg, expr: &Expr) {
         }
         Expr::Verdict(code) => {
             expr_elem(m, "immediate", |d| {
-                d.attr_u32(NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT);
+                d.attr_be32(NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT);
                 let data = d.nested_start(NFTA_IMMEDIATE_DATA);
                 let verdict = d.nested_start(NFTA_DATA_VERDICT);
-                d.attr_u32(NFTA_VERDICT_CODE, *code as u32);
+                d.attr_be32(NFTA_VERDICT_CODE, *code as u32);
                 d.nested_end(verdict);
                 d.nested_end(data);
             });
@@ -522,8 +522,14 @@ impl Msg {
         self.attr(attr_type, &payload);
     }
 
-    fn attr_u32(&mut self, attr_type: u16, value: u32) {
-        self.attr(attr_type, &value.to_ne_bytes());
+    /// A u32 nftables attribute. Unlike rtnetlink, nftables UAPI
+    /// attributes are big-endian: the kernel reads them with
+    /// `nla_get_be32` / `ntohl` (hook numbers, registers, keys,
+    /// verdict codes, ...). Writing native-endian here byte-swaps
+    /// every value on little-endian hosts and the kernel rejects
+    /// the batch with `EOPNOTSUPP` (fleetr-runtime#44).
+    fn attr_be32(&mut self, attr_type: u16, value: u32) {
+        self.attr(attr_type, &value.to_be_bytes());
     }
 
     fn nested_start(&mut self, attr_type: u16) -> usize {
@@ -1014,6 +1020,71 @@ mod tests {
         let types: Vec<u16> = split_batch(&batch).iter().map(|m| m.0).collect();
         assert!(!types.contains(&(sub | NFT_MSG_DELTABLE)));
         assert_eq!(types[1], sub | NFT_MSG_NEWTABLE);
+    }
+
+    /// Parse one level of netlink attributes into (type, payload),
+    /// stripping the nested flag, independently of the encoder.
+    fn parse_attrs(mut buf: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        while buf.len() >= 4 {
+            let len = u16::from_ne_bytes(buf[..2].try_into().unwrap()) as usize;
+            assert!(len >= 4 && len <= buf.len(), "bad attr len");
+            let attr_type = u16::from_ne_bytes(buf[2..4].try_into().unwrap()) & !NLA_F_NESTED;
+            out.push((attr_type, buf[4..len].to_vec()));
+            buf = &buf[align4(len).min(buf.len())..];
+        }
+        out
+    }
+
+    fn attr(attrs: &[(u16, Vec<u8>)], attr_type: u16) -> &[u8] {
+        &attrs
+            .iter()
+            .find(|(t, _)| *t == attr_type)
+            .unwrap_or_else(|| panic!("attr {attr_type} missing"))
+            .1
+    }
+
+    #[test]
+    fn u32_attributes_are_big_endian() {
+        // fleetr-runtime#44: nftables UAPI u32 attributes are
+        // big-endian (the kernel ntohl()s them). Native-endian
+        // encoding byte-swapped hooknum/register/key values and the
+        // kernel rejected the whole batch with EOPNOTSUPP in the
+        // privileged dispatch, while every pure plan test passed.
+        let plan = nat_egress_plan(pod(), svc(), true);
+        let mut seq = 0;
+        let batch = build_batch(&plan, false, &mut || {
+            seq += 1;
+            seq
+        });
+        let msgs = split_batch(&batch);
+        // begin, table, postrouting chain, masquerade rule, ...
+        let chain_attrs = parse_attrs(&msgs[2].3[NFGENMSG_LEN..]);
+        let hook_attrs = parse_attrs(attr(&chain_attrs, NFTA_CHAIN_HOOK));
+        assert_eq!(
+            attr(&hook_attrs, NFTA_HOOK_HOOKNUM),
+            NF_INET_POST_ROUTING.to_be_bytes()
+        );
+        assert_eq!(
+            attr(&hook_attrs, NFTA_HOOK_PRIORITY),
+            PRIORITY_SRCNAT.to_be_bytes()
+        );
+        assert_eq!(
+            attr(&chain_attrs, NFTA_CHAIN_POLICY),
+            NF_ACCEPT.to_be_bytes()
+        );
+        // First expression of the masquerade rule is the payload
+        // load of the source address: dreg/base/offset/len be32.
+        let rule_attrs = parse_attrs(&msgs[3].3[NFGENMSG_LEN..]);
+        let exprs = parse_attrs(attr(&rule_attrs, NFTA_RULE_EXPRESSIONS));
+        let first = parse_attrs(&exprs[0].1);
+        assert_eq!(attr(&first, NFTA_EXPR_NAME), b"payload\0");
+        let data = parse_attrs(attr(&first, NFTA_EXPR_DATA));
+        assert_eq!(attr(&data, NFTA_PAYLOAD_DREG), NFT_REG_1.to_be_bytes());
+        assert_eq!(
+            attr(&data, NFTA_PAYLOAD_OFFSET),
+            IPV4_SADDR_OFFSET.to_be_bytes()
+        );
     }
 
     #[test]
