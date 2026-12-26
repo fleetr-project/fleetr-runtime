@@ -3715,7 +3715,7 @@ fn main() {
         std::fs::write(
             &src,
             r#"
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     if arg == "listen" {
@@ -3730,9 +3730,13 @@ fn main() {
     } else if let Some(target) = arg.strip_prefix("connect:") {
         let addr: std::net::SocketAddr = target.parse().unwrap();
         match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(3)) {
-            Ok(mut stream) => {
+            Ok(stream) => {
+                // Read one line, not to EOF: both listeners keep
+                // the connection open after writing (the external
+                // one reads, the peer Pod sleeps), so read_to_string
+                // would wait forever (fleetr-runtime#44).
                 let mut buf = String::new();
-                let _ = stream.read_to_string(&mut buf);
+                let _ = std::io::BufReader::new(stream).read_line(&mut buf);
                 println!("connected got={}", buf.trim());
             }
             Err(e) => println!("connect-failed {e}"),
