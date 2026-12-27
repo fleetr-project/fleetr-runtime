@@ -1,0 +1,57 @@
+name: CRIU checkpoint/restore e2e (root)
+
+# fleetr-runtime#40 acceptance: a stateful workload survives CRIU
+# checkpoint/restore with its in-memory counter sequence intact.
+# ubuntu-latest only (RULES.md #12). Whether free runners can actually
+# checkpoint/restore is a hypothesis this workflow tests: it prints
+# the CRIU version, `criu check`, and library paths, installs CRIU,
+# and runs the gated test as root with FLEETR_REQUIRE_CRIU=1.
+# A skip is a failure: green-with-skip proves nothing.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/checkpoint.rs
+      - tests/checkpoint.rs
+      - testdata/counter.rs
+      - scripts/criu-poc.sh
+      - docs/checkpoint-restore.md
+      - .github/workflows/criu-e2e.yml
+
+permissions:
+  contents: read
+
+jobs:
+  criu-e2e:
+    name: checkpoint_restore_preserves_counter_state (root)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install CRIU
+        run: |
+          sudo apt-get update
+          # libcriu-dev may not exist on every release; the runtime
+          # library is what the code loads, the CLI is for diagnosis.
+          sudo apt-get install -y criu libcriu-dev || sudo apt-get install -y criu
+      - name: Show CRIU and kernel support
+        run: |
+          uname -r
+          criu --version || true
+          sudo criu check || echo "criu check failed; gated test must name why"
+          ldconfig -p | grep -i criu || echo "no libcriu in ldconfig cache"
+          ls -l /usr/lib/*/libcriu* /usr/lib/libcriu* 2>/dev/null || true
+      - name: Build test binary
+        run: cargo test --test checkpoint --no-run
+      - name: Run CRIU PoC as root (skip = failure)
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" "HOME=$HOME" "FLEETR_REQUIRE_CRIU=1" \
+            cargo test --test checkpoint \
+              checkpoint_restore_preserves_counter_state \
+              -- --exact --nocapture --test-threads=1 2>&1 | tee criu-e2e.log
+          if grep -q 'skipping' criu-e2e.log; then
+            echo '::error::test skipped on the runner; CRIU path NOT verified'
+            exit 1
+          fi
+          grep -q 'checkpoint_restore_preserves_counter_state.*ok' criu-e2e.log
