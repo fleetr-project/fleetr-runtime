@@ -193,8 +193,15 @@ impl ImageReference {
 
     /// Base URL of the registry API. Loopback registries are plain HTTP
     /// (local development registries rarely have certificates); everything
-    /// else is HTTPS.
+    /// else is HTTPS. Docker Hub's canonical name `docker.io` is not its
+    /// API host: `https://docker.io/v2/...` redirects to the www.docker.com
+    /// homepage, so API requests must address `registry-1.docker.io`
+    /// (fleetr-runtime#49). `registry` stays `docker.io` for display and
+    /// credentials lookup.
     fn base_url(&self) -> String {
+        if self.registry == "docker.io" {
+            return "https://registry-1.docker.io".to_owned();
+        }
         let host = self
             .registry
             .rsplit_once(':')
@@ -263,9 +270,10 @@ fn validate_tag(tag: &str) -> Result<(), PullError> {
 }
 
 fn normalize_registry(registry: &str) -> Result<String, PullError> {
-    // Docker Hub's historical hostnames all mean docker.io; the API host
-    // difference (registry-1.docker.io) is handled by redirects/token flow
-    // against docker.io, which answers /v2/ itself.
+    // Docker Hub's historical hostnames all mean the canonical docker.io;
+    // base_url() maps that name to the real API host registry-1.docker.io,
+    // because docker.io itself redirects /v2/ to the www.docker.com
+    // homepage instead of answering the registry API.
     let registry = match registry {
         "index.docker.io" | "registry-1.docker.io" => "docker.io",
         other => other,
@@ -1421,6 +1429,29 @@ mod tests {
             r.to_string(),
             format!("docker.io/library/alpine:3.20@{digest}")
         );
+    }
+
+    #[test]
+    fn docker_hub_api_host_is_registry_1() {
+        // Every Docker Hub spelling must address the real registry API
+        // host, not docker.io (which redirects /v2/ to www.docker.com
+        // HTML; fleetr-runtime#49), while the canonical registry name
+        // stays docker.io.
+        for input in [
+            "nginx",
+            "docker.io/library/nginx",
+            "index.docker.io/library/nginx",
+            "registry-1.docker.io/library/nginx",
+        ] {
+            let r = ImageReference::parse(input).unwrap();
+            assert_eq!(r.registry, "docker.io", "{input}");
+            assert_eq!(r.base_url(), "https://registry-1.docker.io", "{input}");
+        }
+        // Other registries keep addressing their own host.
+        let r = ImageReference::parse("ghcr.io/owner/app").unwrap();
+        assert_eq!(r.base_url(), "https://ghcr.io");
+        let r = ImageReference::parse("localhost:5000/app").unwrap();
+        assert_eq!(r.base_url(), "http://localhost:5000");
     }
 
     #[test]
