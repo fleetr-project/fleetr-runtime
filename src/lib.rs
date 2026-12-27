@@ -51,9 +51,15 @@
 //! the container's own writable rootfs before releasing the child, so
 //! Service names resolve through the agent-local DNS (fleetr#122);
 //! `hostNetwork` containers keep the host resolver untouched.
+//!
+//! Checkpoint/restore for live migration lives in [`checkpoint`]
+//! (fleetr-runtime#40): CRIU via dynamically loaded `libcriu`, with
+//! capability detection naming why it is unavailable on a host that
+//! cannot do it. Orchestration is fleetr-migrate's, not this crate's.
 
 pub mod cache;
 pub mod cgroup;
+pub mod checkpoint;
 pub mod ipam;
 pub mod oci;
 pub mod registry;
