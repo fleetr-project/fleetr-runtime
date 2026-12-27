@@ -63,10 +63,13 @@ land in the image dir and carry CRIU's own diagnosis on failure.
   dispatch.
 - Manual, on a real host: `sudo bash scripts/criu-poc.sh`.
 
-Hypothesis until the CI workflow's first run and/or a manual host run
-say otherwise: that free `ubuntu-latest` runners can actually
-checkpoint/restore (kernel support, privileges, CRIU availability in
-the image). The workflow prints `criu --version`, `criu check`, and
-the library paths so the first run is evidence either way, and the
-result belongs on fleetr-runtime#40 — not a green check that proves
-nothing.
+Confirmed on free `ubuntu-latest` (first workflow run,
+2026-12-27, run 52041320810): CRIU 4.2 (`libcriu.so.2` in
+`/usr/lib/x86_64-linux-gnu/`), `criu check` reports "Looks good", and
+the gated test dumped and restored the counter workload (checkpoint
+image: 14 files, 218539 bytes) with the count sequence consecutive
+across the restore. Note `criu_get_criu_version` was not reported by
+that library build, so `Capability::version` was `None` there; the
+precheck must not require a version value. A manual host run
+(`scripts/criu-poc.sh`) remains the evidence for any specific real
+Node, whose kernel/privileges may differ from the runner's.
