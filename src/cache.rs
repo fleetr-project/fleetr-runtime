@@ -38,7 +38,7 @@
 use crate::oci::{self, ImageConfig};
 use crate::registry::{pull_impl, ImageReference, PullError, Transport};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -403,7 +403,10 @@ impl ImageCache {
             "linux",
             host_arch(),
             credentials,
-            Some(&|digest: &str| self.read_verified_blob(digest)),
+            Some(&|digest: &str| {
+                self.open_verified_blob(digest)
+                    .map(|file| Box::new(file) as Box<dyn Read>)
+            }),
         );
         let pulled = match pulled {
             Ok(pulled) => pulled,
@@ -473,12 +476,12 @@ impl ImageCache {
             let target = self.blob_path(digest);
             // A present blob that no longer hashes to its digest is
             // corrupt and gets replaced by the verified download.
-            if self.read_verified_blob(digest).is_none() {
+            if self.open_verified_blob(digest).is_none() {
                 let source = tmp_layout
                     .join("blobs/sha256")
                     .join(&digest["sha256:".len()..]);
                 if std::fs::rename(&source, &target).is_err()
-                    && self.read_verified_blob(digest).is_none()
+                    && self.open_verified_blob(digest).is_none()
                 {
                     std::fs::copy(&source, &target)?;
                 }
@@ -600,9 +603,34 @@ impl ImageCache {
     /// A cached blob's bytes, only when they still hash to the digest
     /// that names them; a corrupt blob is a cache miss and gets
     /// re-fetched (and overwritten) instead of failing the pull.
-    fn read_verified_blob(&self, digest: &str) -> Option<Vec<u8>> {
-        let data = std::fs::read(self.blob_path(digest)).ok()?;
-        (oci::digest(&data) == digest).then_some(data)
+    /// Opens a cached blob after verifying its digest by streaming it
+    /// through the hasher, so reusing a large layer never holds it in
+    /// memory whole (fleetr-runtime#53). A corrupt entry is a miss, so
+    /// the caller refetches it.
+    fn open_verified_blob(&self, digest: &str) -> Option<std::fs::File> {
+        use sha2::{Digest as _, Sha256};
+        let mut file = std::fs::File::open(self.blob_path(digest)).ok()?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual = format!(
+            "sha256:{}",
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        if actual != digest {
+            return None;
+        }
+        std::fs::File::open(self.blob_path(digest)).ok()
     }
 
     fn read_ref(&self, reference: &ImageReference) -> Option<String> {
