@@ -30,10 +30,13 @@
 //! (and a direct Basic challenge) in [`crate::registry`], and are never
 //! sent over plaintext HTTP except to a loopback registry.
 //!
-//! shortcut: the size cap counts the blob store, not unpacked rootfs
-//! trees. Per-reference lock files are never deleted (see
-//! [`FileLock`]), so `locks/` grows by one small file per reference
-//! ever pulled, the same order as the `refs/` index.
+//! The size cap covers the blob store plus every unpacked rootfs
+//! tree, so a cache under its cap by blobs cannot still fill the disk
+//! with `rootfs/` trees; a rootfs file hard-linked into the blob
+//! store is counted once, as the blob. Per-reference lock files are
+//! never deleted (see [`FileLock`]), so `locks/` grows by one small
+//! file per reference ever pulled, the same order as the `refs/`
+//! index.
 
 use crate::oci::{self, ImageConfig};
 use crate::registry::{pull_impl, ImageReference, PullError, Transport};
@@ -264,8 +267,9 @@ impl ImageCache {
         }
     }
 
-    /// Cap the blob store at `max_bytes`; eviction runs after every
-    /// store (see [`Self::evict`]).
+    /// Cap the cache (blob store plus unpacked rootfs trees) at
+    /// `max_bytes`; eviction runs after every store (see
+    /// [`Self::evict`]).
     pub fn with_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
         self.max_bytes = max_bytes;
         self
@@ -428,8 +432,9 @@ impl ImageCache {
         Ok(image)
     }
 
-    /// Evict least-recently-used images until the blob store fits the
-    /// cap, never touching `referenced` manifest digests. A blob shared
+    /// Evict least-recently-used images until the cache (blob store
+    /// plus unpacked rootfs trees) fits the cap, never touching
+    /// `referenced` manifest digests. A blob shared
     /// with a remaining image is kept. Returns the evicted manifest
     /// digests, oldest first. Without a cap this does nothing.
     pub fn evict(&self, referenced: &BTreeSet<String>) -> Result<Vec<String>, PullError> {
@@ -443,7 +448,7 @@ impl ImageCache {
             return Ok(Vec::new());
         };
         let mut evicted = Vec::new();
-        while self.blob_store_bytes()? > max_bytes {
+        while self.cache_bytes()? > max_bytes {
             let mut images = self.all_metadata()?;
             images.sort_by_key(|m| m.last_used);
             let Some(victim) = images
@@ -727,6 +732,57 @@ impl ImageCache {
         let mut total = 0;
         for entry in std::fs::read_dir(&dir)? {
             total += entry?.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+        Ok(total)
+    }
+
+    /// Total bytes the cap bounds: the blob store plus every unpacked
+    /// rootfs tree under `rootfs/`. A rootfs file hard-linked into
+    /// the blob store (same device and inode as a blob) is already
+    /// counted as that blob and is not counted again; likewise a file
+    /// hard-linked from two rootfs trees (or twice in one) counts
+    /// once, matching the disk it actually occupies. Walking the
+    /// trees at eviction time keeps the accounting correct for caches
+    /// written before rootfs trees were counted, with no metadata
+    /// migration.
+    fn cache_bytes(&self) -> Result<u64, PullError> {
+        use std::os::unix::fs::MetadataExt;
+        let mut total = self.blob_store_bytes()?;
+        // Inodes already counted: every blob, then each rootfs file
+        // as it is counted.
+        let mut counted: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let blobs = self.root.join("blobs/sha256");
+        if blobs.exists() {
+            for entry in std::fs::read_dir(&blobs)? {
+                if let Ok(metadata) = entry?.metadata() {
+                    counted.insert((metadata.dev(), metadata.ino()));
+                }
+            }
+        }
+        let rootfs = self.root.join("rootfs");
+        if !rootfs.exists() {
+            return Ok(total);
+        }
+        let mut stack = vec![rootfs];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                // DirEntry::metadata does not follow symlinks, so a
+                // symlinked directory is counted as a symlink, never
+                // walked into.
+                if metadata.is_dir() {
+                    stack.push(entry.path());
+                } else if metadata.is_file() {
+                    if counted.insert((metadata.dev(), metadata.ino())) {
+                        total += metadata.len();
+                    }
+                } else if metadata.file_type().is_symlink() {
+                    total += metadata.len();
+                }
+            }
         }
         Ok(total)
     }
@@ -1375,6 +1431,77 @@ mod tests {
             "B config evicted"
         );
         assert!(capped.blob_path(&parts_a[1].0).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_counts_unpacked_rootfs_toward_the_cap() {
+        let fixture = Fixture::new();
+        let layer = oci::single_file_tar("hello", b"unpacked bytes\n").unwrap();
+        route_image(&fixture, "owner/app", &image_parts(&layer, "/hello"));
+        let dir = temp_dir("evict-rootfs");
+        let cache = ImageCache::new(dir.join("cache"));
+        let image = cache
+            .ensure(
+                &fixture,
+                &reference("owner/app"),
+                PullPolicy::IfNotPresent,
+                None,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        // The blobs alone fit the cap exactly; only the unpacked
+        // rootfs tree pushes the cache over it. Counting blobs only
+        // (the old shortcut) would evict nothing here.
+        let blob_bytes = cache.blob_store_bytes().unwrap();
+        assert!(cache.cache_bytes().unwrap() > blob_bytes);
+        let capped = ImageCache::new(dir.join("cache")).with_max_bytes(Some(blob_bytes));
+        // A referenced image is never evicted, even over the cap.
+        let evicted = capped
+            .evict(&BTreeSet::from([image.manifest_digest.clone()]))
+            .unwrap();
+        assert!(evicted.is_empty(), "referenced image kept over cap");
+        assert!(image.rootfs.join("hello").exists());
+        // Unreferenced, the rootfs bytes make it the eviction victim.
+        let evicted = capped.evict(&BTreeSet::new()).unwrap();
+        assert_eq!(evicted, vec![image.manifest_digest.clone()]);
+        assert!(!image.rootfs.exists());
+        assert!(capped.lookup(&reference("owner/app")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rootfs_hard_links_are_not_double_counted() {
+        let fixture = Fixture::new();
+        let layer = oci::single_file_tar("hello", b"linked bytes\n").unwrap();
+        let parts = image_parts(&layer, "/hello");
+        route_image(&fixture, "owner/app", &parts);
+        let dir = temp_dir("evict-hardlink");
+        let cache = ImageCache::new(dir.join("cache"));
+        let image = cache
+            .ensure(
+                &fixture,
+                &reference("owner/app"),
+                PullPolicy::IfNotPresent,
+                None,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        let before = cache.cache_bytes().unwrap();
+        // A rootfs file hard-linked into the blob store is the blob's
+        // bytes, already counted; a second link to an unpacked file
+        // is the same bytes again. Neither may grow the total, or a
+        // naive per-path sum would evict images that fit.
+        std::fs::hard_link(
+            cache.blob_path(&parts[2].0),
+            image.rootfs.join("layer-blob"),
+        )
+        .unwrap();
+        std::fs::hard_link(image.rootfs.join("hello"), image.rootfs.join("hello-again")).unwrap();
+        assert_eq!(cache.cache_bytes().unwrap(), before);
+        // And a cap at exactly the counted total evicts nothing.
+        let capped = ImageCache::new(dir.join("cache")).with_max_bytes(Some(before));
+        assert!(capped.evict(&BTreeSet::new()).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
