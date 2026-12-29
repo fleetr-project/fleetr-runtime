@@ -19,9 +19,9 @@
 //! policy live in [`crate::cache`] (fleetr-runtime#23); this module takes
 //! optional credentials for the token challenge and can reuse blobs the
 //! cache already holds.
-//! shortcut: blobs are held in memory while downloading and verifying;
-//! streaming to disk with an incremental hash is deferred until blob
-//! sizes make the memory copy hurt (revisit with a large-image test).
+//! Blobs stream to a temporary file while their digest is computed
+//! incrementally, so a large layer never has to fit in memory; only
+//! verified blobs are renamed into the layout (fleetr-runtime#53).
 
 use crate::cache::RegistryCredentials;
 use crate::oci;
@@ -30,6 +30,7 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const DOCKER_MANIFEST_MEDIA_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
@@ -374,10 +375,45 @@ impl Response {
     }
 }
 
+/// One HTTP response whose body is read incrementally. Blob downloads
+/// use this so a large layer streams to disk instead of being held in
+/// memory whole.
+pub struct StreamingResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Box<dyn Read + Send>,
+}
+
+impl StreamingResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// The HTTP GET the pull flow needs. Implementations must not follow
 /// redirects and must report transport failures as [`PullError::Network`].
 pub trait Transport {
     fn get(&self, url: &str, headers: &[(String, String)]) -> Result<Response, PullError>;
+
+    /// Like [`Transport::get`], but the body is a reader consumed chunk
+    /// by chunk. The default wraps `get`, which holds the body in
+    /// memory; transports that can stream (the real HTTP one) override
+    /// it so blob downloads never materialize the whole blob.
+    fn get_streaming(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<StreamingResponse, PullError> {
+        let response = self.get(url, headers)?;
+        Ok(StreamingResponse {
+            status: response.status,
+            headers: response.headers,
+            body: Box::new(io::Cursor::new(response.body)),
+        })
+    }
 }
 
 /// Result of a successful [`pull`].
@@ -445,7 +481,7 @@ pub fn pull_with_credentials(
 /// like a download and never touches the network, so re-pulling an
 /// image whose layers are cached fetches only the manifest.
 /// Supplies a cached blob's bytes by digest, when the cache holds it.
-pub(crate) type CachedBlobSource<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+pub(crate) type CachedBlobSource<'a> = &'a dyn Fn(&str) -> Option<Box<dyn Read>>;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pull_impl(
@@ -474,7 +510,7 @@ pub(crate) fn pull_impl(
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).map_err(|e| {
         PullError::InvalidResponse(format!("manifest {manifest_digest} is not valid JSON: {e}"))
     })?;
-    let mut blobs: Vec<(String, Vec<u8>)> = vec![(manifest_digest.clone(), manifest_bytes)];
+    let mut blob_digests: Vec<String> = vec![manifest_digest.clone()];
     let mut descriptors = Vec::new();
     if let Some(config) = manifest.get("config") {
         descriptors.push(("config", config.clone()));
@@ -491,6 +527,17 @@ pub(crate) fn pull_impl(
             )))
         }
     }
+    // Stage every blob in a temp directory inside the layout and only
+    // rename them into `blobs/sha256` once all are verified: a digest
+    // or size mismatch, a network error, or an interruption mid-pull
+    // leaves no cache entry and no temp file behind (the staging
+    // directory is removed on drop, success or failure).
+    std::fs::create_dir_all(layout_dir)?;
+    let staging = StagingDir::create(layout_dir)?;
+    std::fs::write(
+        staging.path().join(&manifest_digest["sha256:".len()..]),
+        &manifest_bytes,
+    )?;
     for (what, descriptor) in &descriptors {
         let digest = descriptor["digest"].as_str().ok_or_else(|| {
             PullError::InvalidResponse(format!("{what} descriptor has no digest"))
@@ -498,61 +545,167 @@ pub(crate) fn pull_impl(
         validate_digest(digest).map_err(|_| {
             PullError::InvalidResponse(format!("{what} digest {digest:?} is not sha256:<hex>"))
         })?;
-        if blobs.iter().any(|(d, _)| d == digest) {
+        if blob_digests.iter().any(|d| d == digest) {
             continue; // same blob referenced twice (e.g. empty layers)
         }
-        let data = match cached_blob.and_then(|get| get(digest)) {
-            Some(data) => data,
+        let reader: Box<dyn Read> = match cached_blob.and_then(|get| get(digest)) {
+            Some(reader) => reader,
             None => client.fetch_blob(digest)?,
         };
-        if let Some(size) = descriptor["size"].as_u64() {
-            if size != data.len() as u64 {
+        store_blob_stream(
+            reader,
+            digest,
+            descriptor["size"].as_u64(),
+            what,
+            staging.path(),
+        )?;
+        blob_digests.push(digest.to_owned());
+    }
+    write_layout(
+        layout_dir,
+        reference,
+        &manifest_digest,
+        manifest_bytes.len(),
+        &blob_digests,
+        staging.path(),
+        os,
+        arch,
+    )?;
+    Ok(PulledImage {
+        manifest_digest,
+        layout_dir: layout_dir.to_path_buf(),
+        blobs: blob_digests,
+    })
+}
+
+/// A staging directory inside the layout dir, removed on drop so a
+/// failed or interrupted pull leaves no temp files behind.
+struct StagingDir {
+    path: PathBuf,
+}
+
+impl StagingDir {
+    fn create(layout_dir: &Path) -> Result<Self, PullError> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = layout_dir.join(format!(
+            ".tmp-blobs-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path)?;
+        Ok(StagingDir { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Streams one blob from `reader` to a temp file in `dir`, computing
+/// its digest incrementally, and renames it to its digest name only
+/// after size and digest verify against the descriptor. The
+/// descriptor size is a hard cap enforced while streaming: once more
+/// bytes arrive than the descriptor declares, the download is aborted
+/// (before writing the excess) so a hostile or broken registry cannot
+/// fill the disk. Any failure removes the temp file.
+fn store_blob_stream(
+    mut reader: impl Read,
+    digest: &str,
+    size: Option<u64>,
+    what: &str,
+    dir: &Path,
+) -> Result<(), PullError> {
+    use sha2::{Digest as _, Sha256};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let hex = &digest["sha256:".len()..];
+    let tmp = dir.join(format!(
+        ".tmp-{hex}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| {
+                PullError::Network(format!("downloading {what} blob {digest}: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            received += n as u64;
+            if let Some(size) = size {
+                if received > size {
+                    return Err(PullError::InvalidResponse(format!(
+                        "{what} blob {digest}: descriptor size {size}, \
+                         downloaded {received} bytes"
+                    )));
+                }
+            }
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n])?;
+        }
+        if let Some(size) = size {
+            if received != size {
                 return Err(PullError::InvalidResponse(format!(
-                    "{what} blob {digest}: descriptor size {size}, downloaded {} bytes",
-                    data.len()
+                    "{what} blob {digest}: descriptor size {size}, \
+                     downloaded {received} bytes"
                 )));
             }
         }
-        let actual = oci::digest(&data);
+        let actual = format!(
+            "sha256:{}",
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
         if actual != digest {
             return Err(PullError::DigestMismatch {
                 expected: digest.to_owned(),
                 actual,
             });
         }
-        blobs.push((digest.to_owned(), data));
+        drop(file);
+        std::fs::rename(&tmp, dir.join(hex))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    write_layout(layout_dir, reference, &manifest_digest, &blobs, os, arch)?;
-    Ok(PulledImage {
-        manifest_digest,
-        layout_dir: layout_dir.to_path_buf(),
-        blobs: blobs.into_iter().map(|(digest, _)| digest).collect(),
-    })
+    result
 }
 
 /// Stores verified blobs plus `oci-layout` and an `index.json` pointing at
-/// the pulled manifest. Blobs land via temp file + rename so a crash never
-/// leaves a partial blob under its digest name.
+/// the pulled manifest. Blobs were staged under their digest names in
+/// `staging_dir` (same filesystem) and land via rename, so a crash never
+/// leaves a partial blob under its digest name in the layout.
+#[allow(clippy::too_many_arguments)]
 fn write_layout(
     layout_dir: &Path,
     reference: &ImageReference,
     manifest_digest: &str,
-    blobs: &[(String, Vec<u8>)],
+    manifest_size: usize,
+    blobs: &[String],
+    staging_dir: &Path,
     os: &str,
     arch: &str,
 ) -> Result<(), PullError> {
     let blob_dir = layout_dir.join("blobs/sha256");
     std::fs::create_dir_all(&blob_dir)?;
-    for (digest, data) in blobs {
+    for digest in blobs {
         let hex = &digest["sha256:".len()..];
-        let tmp = blob_dir.join(format!(".tmp-{hex}-{}", std::process::id()));
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(&tmp, blob_dir.join(hex))?;
+        std::fs::rename(staging_dir.join(hex), blob_dir.join(hex))?;
     }
-    let manifest_size = blobs
-        .iter()
-        .find(|(d, _)| d == manifest_digest)
-        .map_or(0, |(_, data)| data.len());
     let mut descriptor = serde_json::json!({
         "mediaType": oci::MANIFEST_MEDIA_TYPE,
         "digest": manifest_digest,
@@ -595,8 +748,31 @@ struct Client<'a> {
 
 impl Client<'_> {
     /// GET with redirect following and one anonymous-token retry on a 401
-    /// Bearer challenge. `what` names the resource for error messages.
+    /// Bearer challenge, reading the whole body. `what` names the
+    /// resource for error messages.
     fn get(&mut self, url: &str, accept: Option<&str>, what: &str) -> Result<Response, PullError> {
+        let mut response = self.get_streaming(url, accept, what)?;
+        let mut body = Vec::new();
+        response
+            .body
+            .read_to_end(&mut body)
+            .map_err(|e| PullError::Network(format!("reading {what} body: {e}")))?;
+        Ok(Response {
+            status: response.status,
+            headers: response.headers,
+            body,
+        })
+    }
+
+    /// [`Client::get`] without reading the body: the caller streams it
+    /// (blob downloads). Redirect and auth handling are identical; a
+    /// non-2xx body is dropped unread.
+    fn get_streaming(
+        &mut self,
+        url: &str,
+        accept: Option<&str>,
+        what: &str,
+    ) -> Result<StreamingResponse, PullError> {
         let mut url = url.to_owned();
         let mut send_token = true;
         for _ in 0..=MAX_REDIRECTS {
@@ -616,7 +792,7 @@ impl Client<'_> {
                     }
                 }
             }
-            let response = self.transport.get(&url, &headers)?;
+            let response = self.transport.get_streaming(&url, &headers)?;
             match response.status {
                 200..=299 => return Ok(response),
                 301 | 302 | 303 | 307 | 308 => {
@@ -852,14 +1028,18 @@ impl Client<'_> {
         Ok((body, actual))
     }
 
-    fn fetch_blob(&mut self, digest: &str) -> Result<Vec<u8>, PullError> {
+    /// Opens a blob download; the caller streams the body to disk
+    /// while verifying it, so the blob is never held in memory whole.
+    fn fetch_blob(&mut self, digest: &str) -> Result<Box<dyn Read>, PullError> {
         let url = format!(
             "{}/v2/{}/blobs/{}",
             self.reference.base_url(),
             self.reference.repository,
             digest
         );
-        Ok(self.get(&url, None, &format!("blob {digest}"))?.body)
+        Ok(self
+            .get_streaming(&url, None, &format!("blob {digest}"))?
+            .body)
     }
 }
 
@@ -1021,8 +1201,12 @@ fn resolve_redirect(current: &str, location: &str) -> Result<String, PullError> 
 #[derive(Debug, Default)]
 pub struct HttpTransport;
 
-impl Transport for HttpTransport {
-    fn get(&self, url: &str, headers: &[(String, String)]) -> Result<Response, PullError> {
+impl HttpTransport {
+    fn open(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<StreamingResponse, PullError> {
         let parsed = ParsedUrl::parse(url)?;
         validate_request(&parsed, headers)?;
         let mut stream = parsed.connect()?;
@@ -1038,7 +1222,38 @@ impl Transport for HttpTransport {
         stream
             .write_all(request.as_bytes())
             .map_err(|e| PullError::Network(format!("sending request to {url}: {e}")))?;
-        read_response(&mut BufReader::new(stream), url)
+        let mut reader = BufReader::new(stream);
+        let (status, headers) = read_response_head(&mut reader, url)?;
+        let body = BodyReader::new(reader, status, &headers, url)?;
+        Ok(StreamingResponse {
+            status,
+            headers,
+            body: Box::new(body),
+        })
+    }
+}
+
+impl Transport for HttpTransport {
+    fn get(&self, url: &str, headers: &[(String, String)]) -> Result<Response, PullError> {
+        let mut response = self.open(url, headers)?;
+        let mut body = Vec::new();
+        response
+            .body
+            .read_to_end(&mut body)
+            .map_err(|e| PullError::Network(format!("reading response from {url}: {e}")))?;
+        Ok(Response {
+            status: response.status,
+            headers: response.headers,
+            body,
+        })
+    }
+
+    fn get_streaming(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<StreamingResponse, PullError> {
+        self.open(url, headers)
     }
 }
 
@@ -1238,11 +1453,16 @@ fn default_port(https: bool) -> u16 {
     }
 }
 
-trait ReadWrite: Read + Write {}
+trait ReadWrite: Read + Write + Send {}
 impl ReadWrite for TcpStream {}
 impl ReadWrite for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {}
 
-fn read_response(reader: &mut impl BufRead, url: &str) -> Result<Response, PullError> {
+/// Reads the status line and headers; the body stays unread in
+/// `reader` for [`BodyReader`] to stream.
+fn read_response_head(
+    reader: &mut impl BufRead,
+    url: &str,
+) -> Result<(u16, Vec<(String, String)>), PullError> {
     let network = |e: io::Error| PullError::Network(format!("reading response from {url}: {e}"));
     let mut status_line = String::new();
     reader.read_line(&mut status_line).map_err(network)?;
@@ -1279,60 +1499,150 @@ fn read_response(reader: &mut impl BufRead, url: &str) -> Result<Response, PullE
         })?;
         headers.push((name.trim().to_owned(), value.trim().to_owned()));
     }
-    let response = Response {
-        status,
-        headers,
-        body: Vec::new(),
-    };
-    let mut body = Vec::new();
-    if status == 204 || status == 304 {
-        // No body by definition.
-    } else if response
-        .header("Transfer-Encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-    {
-        loop {
-            let mut size_line = String::new();
-            reader.read_line(&mut size_line).map_err(network)?;
-            let size =
-                usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("").trim(), 16)
+    Ok((status, headers))
+}
+
+/// Incremental HTTP/1.1 body reader: `Content-Length`, chunked
+/// transfer encoding, or read-until-close, decoded chunk by chunk so
+/// a blob download never materializes in memory. Framing errors are
+/// `io::Error`s; the pull layer maps them to `PullError::Network`.
+struct BodyReader<R: BufRead> {
+    reader: R,
+    kind: BodyKind,
+    url: String,
+}
+
+enum BodyKind {
+    /// 204/304: no body by definition.
+    Empty,
+    Length {
+        remaining: u64,
+    },
+    Chunked {
+        remaining: u64,
+        done: bool,
+    },
+    UntilClose,
+}
+
+impl<R: BufRead> BodyReader<R> {
+    fn new(
+        reader: R,
+        status: u16,
+        headers: &[(String, String)],
+        url: &str,
+    ) -> Result<Self, PullError> {
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        let kind = if status == 204 || status == 304 {
+            BodyKind::Empty
+        } else if header("Transfer-Encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            BodyKind::Chunked {
+                remaining: 0,
+                done: false,
+            }
+        } else if let Some(length) = header("Content-Length") {
+            let length: u64 = length.trim().parse().map_err(|_| {
+                PullError::InvalidResponse(format!(
+                    "malformed Content-Length {length:?} from {url}"
+                ))
+            })?;
+            BodyKind::Length { remaining: length }
+        } else {
+            BodyKind::UntilClose
+        };
+        Ok(BodyReader {
+            reader,
+            kind,
+            url: url.to_owned(),
+        })
+    }
+}
+
+impl<R: BufRead> Read for BodyReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match &mut self.kind {
+            BodyKind::Empty => Ok(0),
+            BodyKind::Length { remaining } => {
+                if *remaining == 0 {
+                    return Ok(0);
+                }
+                let want = (*remaining).min(buf.len() as u64) as usize;
+                let n = self.reader.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("response from {} ended {} bytes early", self.url, remaining),
+                    ));
+                }
+                *remaining -= n as u64;
+                Ok(n)
+            }
+            BodyKind::UntilClose => self.reader.read(buf),
+            BodyKind::Chunked { remaining, done } => {
+                if *done {
+                    return Ok(0);
+                }
+                if *remaining == 0 {
+                    // Next chunk-size line, then that many bytes + CRLF.
+                    let mut size_line = String::new();
+                    self.reader.read_line(&mut size_line)?;
+                    let size = u64::from_str_radix(
+                        size_line.trim().split(';').next().unwrap_or("").trim(),
+                        16,
+                    )
                     .map_err(|_| {
-                        PullError::InvalidResponse(format!(
-                            "malformed chunk size {size_line:?} from {url}"
-                        ))
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("malformed chunk size {size_line:?} from {}", self.url),
+                        )
                     })?;
-            if size == 0 {
-                // Trailer headers end with an empty line.
-                loop {
-                    let mut trailer = String::new();
-                    reader.read_line(&mut trailer).map_err(network)?;
-                    if trailer.trim().is_empty() {
-                        break;
+                    if size == 0 {
+                        // Trailer headers end with an empty line.
+                        loop {
+                            let mut trailer = String::new();
+                            self.reader.read_line(&mut trailer)?;
+                            if trailer.trim().is_empty() {
+                                break;
+                            }
+                        }
+                        *done = true;
+                        return Ok(0);
+                    }
+                    *remaining = size;
+                }
+                let want = (*remaining).min(buf.len() as u64) as usize;
+                let n = self.reader.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("chunked response from {} ended mid-chunk", self.url),
+                    ));
+                }
+                *remaining -= n as u64;
+                if *remaining == 0 {
+                    let mut crlf = [0u8; 2];
+                    self.reader.read_exact(&mut crlf)?;
+                    if &crlf != b"\r\n" {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("chunk from {} is not followed by CRLF", self.url),
+                        ));
                     }
                 }
-                break;
-            }
-            let start = body.len();
-            body.resize(start + size, 0);
-            reader.read_exact(&mut body[start..]).map_err(network)?;
-            let mut crlf = [0u8; 2];
-            reader.read_exact(&mut crlf).map_err(network)?;
-            if &crlf != b"\r\n" {
-                return Err(PullError::InvalidResponse(format!(
-                    "chunk from {url} is not followed by CRLF"
-                )));
+                Ok(n)
             }
         }
-    } else if let Some(length) = response.header("Content-Length") {
-        let length: usize = length.trim().parse().map_err(|_| {
-            PullError::InvalidResponse(format!("malformed Content-Length {length:?} from {url}"))
-        })?;
-        body.resize(length, 0);
-        reader.read_exact(&mut body).map_err(network)?;
-    } else {
-        reader.read_to_end(&mut body).map_err(network)?;
     }
-    Ok(Response { body, ..response })
 }
 
 #[cfg(test)]
@@ -1778,6 +2088,207 @@ mod tests {
         // Nothing was stored: no layout files at all.
         assert!(!dir.join("index.json").exists());
         assert!(!dir.join("blobs").exists());
+        // And no staging/temp file was left behind either.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A blob body generated on the fly (never materialized), counting
+    /// how many bytes the pull actually consumed. Optionally fails
+    /// mid-stream, simulating a dropped connection.
+    struct PatternReader {
+        pos: u64,
+        len: u64,
+        fail_after: Option<u64>,
+        served: std::sync::Arc<AtomicU64>,
+    }
+
+    impl Read for PatternReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.fail_after.is_some_and(|limit| self.pos >= limit) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "connection dropped mid-blob",
+                ));
+            }
+            let n = ((self.len - self.pos).min(buf.len() as u64)) as usize;
+            for (i, byte) in buf[..n].iter_mut().enumerate() {
+                *byte = ((self.pos + i as u64) % 251) as u8;
+            }
+            self.pos += n as u64;
+            self.served.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    fn pattern_digest(len: u64) -> String {
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        let mut pos = 0u64;
+        let mut buf = [0u8; 8192];
+        while pos < len {
+            let n = ((len - pos).min(buf.len() as u64)) as usize;
+            for (i, byte) in buf[..n].iter_mut().enumerate() {
+                *byte = ((pos + i as u64) % 251) as u8;
+            }
+            hasher.update(&buf[..n]);
+            pos += n as u64;
+        }
+        format!(
+            "sha256:{}",
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
+
+    /// Serves a manifest + config from memory and one layer only via
+    /// `get_streaming`: a pull that fetched blobs through `get` (the
+    /// in-memory path) would fail, so these tests pin the streaming
+    /// path, not just its result.
+    struct StreamingFixture {
+        manifest: Vec<u8>,
+        config: Vec<u8>,
+        config_digest: String,
+        layer_digest: String,
+        layer_served_len: u64,
+        fail_after: Option<u64>,
+        served: std::sync::Arc<AtomicU64>,
+    }
+
+    impl StreamingFixture {
+        fn new(layer_descriptor_size: u64, layer_served_len: u64) -> Self {
+            let config = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
+            let layer_digest = pattern_digest(layer_descriptor_size);
+            let manifest = serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": oci::MANIFEST_MEDIA_TYPE,
+                "config": {
+                    "mediaType": oci::CONFIG_MEDIA_TYPE,
+                    "digest": oci::digest(&config),
+                    "size": config.len(),
+                },
+                "layers": [{
+                    "mediaType": oci::LAYER_MEDIA_TYPE,
+                    "digest": layer_digest,
+                    "size": layer_descriptor_size,
+                }],
+            }))
+            .unwrap();
+            StreamingFixture {
+                manifest,
+                config_digest: oci::digest(&config),
+                config,
+                layer_digest,
+                layer_served_len,
+                fail_after: None,
+                served: std::sync::Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    impl Transport for StreamingFixture {
+        fn get(&self, url: &str, _headers: &[(String, String)]) -> Result<Response, PullError> {
+            if url.contains("/manifests/") {
+                Ok(ok(self.manifest.clone()))
+            } else if url.ends_with(&self.config_digest) {
+                Ok(ok(self.config.clone()))
+            } else {
+                Err(PullError::Network(format!(
+                    "layer must be fetched streaming, not via get: {url}"
+                )))
+            }
+        }
+
+        fn get_streaming(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+        ) -> Result<StreamingResponse, PullError> {
+            if url.ends_with(&self.layer_digest) {
+                Ok(StreamingResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: Box::new(PatternReader {
+                        pos: 0,
+                        len: self.layer_served_len,
+                        fail_after: self.fail_after,
+                        served: self.served.clone(),
+                    }),
+                })
+            } else {
+                let response = self.get(url, headers)?;
+                Ok(StreamingResponse {
+                    status: response.status,
+                    headers: response.headers,
+                    body: Box::new(io::Cursor::new(response.body)),
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn pull_streams_large_blob_to_disk() {
+        // Well past the 64 KiB streaming buffer: the layer is generated
+        // chunk by chunk and must land in the layout byte-exact.
+        let layer_len = 4 * 1024 * 1024 + 12_345;
+        let fixture = StreamingFixture::new(layer_len, layer_len);
+        let dir = temp_dir("stream-large");
+        let reference = ImageReference::parse("ghcr.io/owner/app").unwrap();
+        let pulled = pull_for_platform(&fixture, &reference, &dir, "linux", "amd64").unwrap();
+        assert_eq!(fixture.served.load(Ordering::Relaxed), layer_len);
+        let stored = dir
+            .join("blobs/sha256")
+            .join(&fixture.layer_digest["sha256:".len()..]);
+        assert_eq!(std::fs::metadata(&stored).unwrap().len(), layer_len);
+        assert_eq!(
+            oci::digest(&std::fs::read(&stored).unwrap()),
+            fixture.layer_digest
+        );
+        assert!(pulled.blobs.contains(&fixture.layer_digest));
+        // No staging directory remains after success.
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pull_aborts_oversize_blob_stream_and_cleans_up() {
+        // Descriptor declares 100_000 bytes; the registry tries to send
+        // 5 MB. The pull must abort once the cap is exceeded instead of
+        // consuming (or storing) the whole body.
+        let fixture = StreamingFixture::new(100_000, 5_000_000);
+        let dir = temp_dir("stream-oversize");
+        let reference = ImageReference::parse("ghcr.io/owner/app").unwrap();
+        let err = pull_for_platform(&fixture, &reference, &dir, "linux", "amd64").unwrap_err();
+        assert!(
+            matches!(&err, PullError::InvalidResponse(m) if m.contains("descriptor size 100000")),
+            "{err:?}"
+        );
+        let served = fixture.served.load(Ordering::Relaxed);
+        assert!(
+            served <= 100_000 + 64 * 1024,
+            "aborted late: consumed {served} of 5000000 bytes"
+        );
+        // Neither a cache entry nor a temp file remains.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pull_cleans_up_when_blob_stream_is_interrupted() {
+        let mut fixture = StreamingFixture::new(1_000_000, 1_000_000);
+        fixture.fail_after = Some(10_000);
+        let dir = temp_dir("stream-interrupted");
+        let reference = ImageReference::parse("ghcr.io/owner/app").unwrap();
+        let err = pull_for_platform(&fixture, &reference, &dir, "linux", "amd64").unwrap_err();
+        assert!(matches!(&err, PullError::Network(_)), "{err:?}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
