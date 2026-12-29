@@ -443,6 +443,215 @@ fn existing_parent(root: &Path, components: &[PathBuf]) -> io::Result<Option<Pat
     Ok(Some(cur))
 }
 
+/// A pax GNU sparse file (`GNU.sparse.*` keys, what
+/// `tar --format=posix --sparse` emits): the header name is a dummy
+/// (`./GNUSparseFile.<pid>/<name>`), the real path and logical size are
+/// in the pax keys, and the sparse map is prepended to the entry data.
+struct SparseFile {
+    name: Vec<u8>,
+    realsize: u64,
+}
+
+/// Collects the `GNU.sparse.*` pax keys of an entry. `Ok(None)` when the
+/// entry is not sparse; a sparse entry that is not version 1.0, or is
+/// missing a required key, or carries a key this unpacker does not
+/// understand, is refused loudly instead of being unpacked as a plain
+/// file at the dummy path with corrupt content.
+fn sparse_pax(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<Option<SparseFile>> {
+    let Some(pax) = entry.pax_extensions()? else {
+        return Ok(None);
+    };
+    let mut major = None;
+    let mut minor = None;
+    let mut name = None;
+    let mut realsize = None;
+    let mut sparse = false;
+    for ext in pax {
+        let ext = ext?;
+        let key = ext.key_bytes();
+        if !key.starts_with(b"GNU.sparse.") {
+            continue;
+        }
+        sparse = true;
+        let value = ext.value_bytes();
+        match key {
+            b"GNU.sparse.major" => major = Some(value.to_vec()),
+            b"GNU.sparse.minor" => minor = Some(value.to_vec()),
+            b"GNU.sparse.name" => name = Some(value.to_vec()),
+            b"GNU.sparse.realsize" => realsize = Some(value.to_vec()),
+            other => {
+                return Err(invalid(format!(
+                    "pax GNU sparse file carries unsupported key {:?}; \
+                     refusing to unpack it as a plain file",
+                    String::from_utf8_lossy(other)
+                )))
+            }
+        }
+    }
+    if !sparse {
+        return Ok(None);
+    }
+    let shown = name
+        .as_deref()
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .unwrap_or_else(|| String::from_utf8_lossy(&entry.path_bytes()).into_owned());
+    if major.as_deref() != Some(b"1".as_slice()) || minor.as_deref() != Some(b"0".as_slice()) {
+        return Err(invalid(format!(
+            "pax GNU sparse file {shown:?} is version {}.{}, not 1.0; \
+             refusing to unpack it as a plain file",
+            major
+                .as_deref()
+                .map(String::from_utf8_lossy)
+                .unwrap_or_default(),
+            minor
+                .as_deref()
+                .map(String::from_utf8_lossy)
+                .unwrap_or_default()
+        )));
+    }
+    let name = name.ok_or_else(|| {
+        invalid(format!(
+            "pax GNU sparse file {shown:?} has no GNU.sparse.name; refusing to unpack it"
+        ))
+    })?;
+    let realsize = realsize
+        .as_deref()
+        .and_then(parse_sparse_number)
+        .ok_or_else(|| {
+            invalid(format!(
+                "pax GNU sparse file {shown:?} has no valid GNU.sparse.realsize; \
+                 refusing to unpack it"
+            ))
+        })?;
+    Ok(Some(SparseFile { name, realsize }))
+}
+
+/// Strict decimal for sparse map numbers and `GNU.sparse.realsize`:
+/// digits only, no sign, spaces, or overflow.
+fn parse_sparse_number(raw: &[u8]) -> Option<u64> {
+    if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(raw).ok()?.parse().ok()
+}
+
+/// Parses the sparse map prepended to a GNU.sparse 1.0 entry's data and
+/// returns the stored fragments as `(logical offset, stored bytes)`.
+///
+/// GNU tar writes the map as a fragment count on its own line, then an
+/// offset line and a size line per fragment (the last fragment is the
+/// zero-size terminator at the real size), a NUL byte, and zero padding
+/// up to a 512-byte boundary; the stored chunks follow. The comma form
+/// (`offset,size` lines terminated by an empty line, chunks immediately
+/// after) is accepted too. Either way the stored data must be exactly
+/// the chunks the map describes: out-of-order, overlapping, or
+/// out-of-range fragments and truncated or extra data are refused,
+/// never silently unpacked.
+fn sparse_fragments<'a>(
+    data: &'a [u8],
+    realsize: u64,
+    shown: &str,
+) -> io::Result<Vec<(u64, &'a [u8])>> {
+    let bad = |why: &str| {
+        invalid(format!(
+            "pax GNU sparse file {shown:?} has a malformed sparse map ({why}); \
+             refusing to unpack it"
+        ))
+    };
+    // One map line: bytes up to the next newline, and the offset after it.
+    let line = |pos: usize| -> io::Result<(&[u8], usize)> {
+        let rest = data.get(pos..).ok_or_else(|| bad("truncated map"))?;
+        let nl = rest
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| bad("truncated map"))?;
+        Ok((&rest[..nl], pos + nl + 1))
+    };
+    let number = |raw: &[u8]| parse_sparse_number(raw).ok_or_else(|| bad("bad number"));
+
+    let (first, mut pos) = line(0)?;
+    let mut map: Vec<(u64, u64)> = Vec::new();
+    // Where the stored chunks may start: right after the map, and (GNU
+    // tar form only) after zero padding to a 512-byte boundary.
+    let mut chunk_starts = Vec::new();
+    if first.contains(&b',') {
+        let mut raw = first;
+        loop {
+            if raw.is_empty() {
+                break;
+            }
+            let comma = raw
+                .iter()
+                .position(|&b| b == b',')
+                .ok_or_else(|| bad("fragment is not offset,size"))?;
+            map.push((number(&raw[..comma])?, number(&raw[comma + 1..])?));
+            let (next, next_pos) = line(pos)?;
+            raw = next;
+            pos = next_pos;
+        }
+        chunk_starts.push(pos);
+    } else {
+        let count = number(first)?;
+        // Each fragment needs at least "0\n0\n" of map, so a count the
+        // data cannot hold is malformed before any allocation for it.
+        if count > (data.len() / 4 + 1) as u64 {
+            return Err(bad("fragment count exceeds the entry data"));
+        }
+        for _ in 0..count {
+            let (offset, next) = line(pos)?;
+            let offset = number(offset)?;
+            let (size, next) = line(next)?;
+            map.push((offset, number(size)?));
+            pos = next;
+        }
+        chunk_starts.push(pos);
+        let padded = pos.next_multiple_of(512);
+        if padded != pos {
+            chunk_starts.push(padded);
+        }
+    }
+
+    let mut stored: u64 = 0;
+    let mut prev_end: u64 = 0;
+    for (i, &(offset, size)) in map.iter().enumerate() {
+        if offset < prev_end {
+            return Err(bad("fragments out of order or overlapping"));
+        }
+        if size == 0 && i + 1 != map.len() {
+            return Err(bad("zero-size fragment is not the last fragment"));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| bad("fragment end overflows"))?;
+        if end > realsize {
+            return Err(bad("fragment extends past GNU.sparse.realsize"));
+        }
+        prev_end = end;
+        stored = stored
+            .checked_add(size)
+            .ok_or_else(|| bad("stored size overflows"))?;
+    }
+
+    let start = chunk_starts
+        .into_iter()
+        .find(|&start| {
+            // The padded form is only the padded form if the padding
+            // (the NUL terminator and the zeros after it) is all zero.
+            data.get(pos..start)
+                .is_some_and(|pad| pad.iter().all(|&b| b == 0))
+                && (data.len() - start) as u64 == stored
+        })
+        .ok_or_else(|| bad("stored data is truncated or has extra bytes"))?;
+    let mut fragments = Vec::with_capacity(map.len());
+    let mut at = start;
+    for &(offset, size) in &map {
+        let size = size as usize;
+        fragments.push((offset, &data[at..at + size]));
+        at += size;
+    }
+    Ok(fragments)
+}
+
 struct Unpacker {
     root: PathBuf,
     /// Directory modes to apply after all layers (deepest last wins per
@@ -523,38 +732,13 @@ impl Unpacker {
                 // entry.*_bytes(), not header.*_bytes(): only the entry
                 // accessors apply pax/GNU long-name records, which real
                 // layers use for paths over 100 bytes.
-                // Pax-encoded GNU sparse files (`GNU.sparse.*` keys, what
-                // `tar --format=posix --sparse` emits) carry a dummy header
-                // name (`./GNUSparseFile.<pid>/<name>`) and a sparse map
-                // prepended to the data. The tar reader applies pax
-                // path/linkpath but not these keys, so unpacking as a plain
-                // file would silently land corrupt content at the dummy
-                // path. Refuse loudly, naming the real file, instead.
-                // shortcut: implement GNU.sparse 1.0 expansion if a real
-                // image ever ships sparse files in a layer.
-                if let Some(pax) = entry.pax_extensions()? {
-                    let mut sparse_name = None;
-                    let mut is_sparse = false;
-                    for ext in pax {
-                        let ext = ext?;
-                        if ext.key_bytes().starts_with(b"GNU.sparse.") {
-                            is_sparse = true;
-                            if ext.key_bytes() == b"GNU.sparse.name" {
-                                sparse_name =
-                                    Some(String::from_utf8_lossy(ext.value_bytes()).into_owned());
-                            }
-                        }
-                    }
-                    if is_sparse {
-                        return Err(invalid(format!(
-                        "pax GNU sparse file {:?} is not supported;                          refusing to unpack it as a plain file",
-                        sparse_name.unwrap_or_else(|| {
-                            String::from_utf8_lossy(&entry.path_bytes()).into_owned()
-                        })
-                    )));
-                    }
-                }
-                let raw_path = entry.path_bytes().into_owned();
+                let sparse = sparse_pax(&mut entry)?;
+                let raw_path = match &sparse {
+                    // The real path, not the dummy header name; it goes
+                    // through the same safe_components check below.
+                    Some(sparse) => sparse.name.clone(),
+                    None => entry.path_bytes().into_owned(),
+                };
                 let components = safe_components(&raw_path, "layer entry")?;
                 if components.is_empty() {
                     continue; // the root dir itself
@@ -569,6 +753,18 @@ impl Unpacker {
                 // dropped; revisit if an image needs them.
                 let mode = header.mode().unwrap_or(0o644) & 0o7777 & !0o6000;
                 let kind = header.entry_type();
+                if sparse.is_some()
+                    && !kind.is_file()
+                    && kind != tar::EntryType::Continuous
+                    && kind != tar::EntryType::GNUSparse
+                {
+                    return Err(invalid(format!(
+                        "pax GNU sparse file {:?} has non-file entry type {:?}; \
+                         refusing to unpack it",
+                        String::from_utf8_lossy(&raw_path),
+                        kind
+                    )));
+                }
                 if kind.is_dir() {
                     // Only the parents go through create_parents: replacing
                     // the final component is not writing through it, so a
@@ -611,8 +807,32 @@ impl Unpacker {
                     let path = dir.join(name);
                     self.forget_dir_modes(&path);
                     remove_tree(&path)?;
-                    let mut file = std::fs::File::create(&path)?;
-                    io::copy(&mut entry, &mut file)?;
+                    if let Some(sparse) = &sparse {
+                        // Validate the whole map against the stored data
+                        // before creating anything, so a malformed sparse
+                        // file leaves no partial output. The stored data
+                        // is bounded by the layer already in memory.
+                        let mut stored = Vec::new();
+                        entry.read_to_end(&mut stored)?;
+                        let shown = String::from_utf8_lossy(&raw_path).into_owned();
+                        let fragments = sparse_fragments(&stored, sparse.realsize, &shown)?;
+                        let mut file = std::fs::File::create(&path)?;
+                        // Size first, then write the stored chunks at
+                        // their offsets: the holes read back as zeros
+                        // without writing them (a huge realsize stays a
+                        // sparse file on disk, not a disk-filling one).
+                        file.set_len(sparse.realsize)?;
+                        use std::io::{Seek, SeekFrom, Write};
+                        for (offset, chunk) in fragments {
+                            if !chunk.is_empty() {
+                                file.seek(SeekFrom::Start(offset))?;
+                                file.write_all(chunk)?;
+                            }
+                        }
+                    } else {
+                        let mut file = std::fs::File::create(&path)?;
+                        io::copy(&mut entry, &mut file)?;
+                    }
                     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
                 } else if kind == tar::EntryType::Symlink {
                     let raw_target = entry
@@ -1525,24 +1745,29 @@ mod reader_tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
-    #[test]
-    fn pax_gnu_sparse_file_is_a_loud_error_not_corrupt_output() {
-        // `tar --format=posix --sparse` shape: a pax header carrying
-        // GNU.sparse.* keys, a dummy header name, and the sparse map
-        // prepended to the stored data. Unpacking it as a plain file
-        // would silently land corrupt content at the dummy path.
-        let base = temp("pax-sparse");
+    /// A layer holding one pax GNU sparse entry: pax header with the
+    /// given version/name/realsize, then the dummy-named file entry
+    /// carrying `stored` (sparse map + stored chunks).
+    fn sparse_layer(
+        major: &str,
+        minor: &str,
+        name: &'static str,
+        realsize: &str,
+        mode: u32,
+        stored: Vec<u8>,
+    ) -> Vec<u8> {
         let mut pax = Vec::new();
         for (k, v) in [
-            ("GNU.sparse.major", "1"),
-            ("GNU.sparse.minor", "0"),
-            ("GNU.sparse.name", "big"),
-            ("GNU.sparse.realsize", "8197"),
+            ("GNU.sparse.major", major),
+            ("GNU.sparse.minor", minor),
+            ("GNU.sparse.name", name),
+            ("GNU.sparse.realsize", realsize),
         ] {
             pax.extend_from_slice(pax_record(k, v));
         }
         let pax: &'static [u8] = Box::leak(pax.into_boxed_slice());
-        let layer = gz(&tar(&[
+        let stored: &'static [u8] = Box::leak(stored.into_boxed_slice());
+        gz(&tar(&[
             Entry {
                 name: "PaxHeaders/big",
                 mode: 0o644,
@@ -1550,17 +1775,124 @@ mod reader_tests {
                 link: "",
                 data: pax,
             },
-            file("./GNUSparseFile.1234/big", 0o644, b"1\n0\n5\nhello"),
-        ]));
+            file("./GNUSparseFile.1234/big", mode, stored),
+        ]))
+    }
+
+    /// GNU tar's stored form: fragment count line, offset/size lines
+    /// (including the zero-size terminator at the real size), a NUL,
+    /// zero padding to 512, then the stored chunks.
+    fn gnu_sparse_stored(fragments: &[(u64, &[u8])], realsize: u64) -> Vec<u8> {
+        let mut out = format!("{}\n", fragments.len() + 1).into_bytes();
+        for (offset, chunk) in fragments {
+            out.extend_from_slice(format!("{offset}\n{}\n", chunk.len()).as_bytes());
+        }
+        out.extend_from_slice(format!("{realsize}\n0\n\0").as_bytes());
+        out.resize(out.len().next_multiple_of(512), 0);
+        for (_, chunk) in fragments {
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn pax_gnu_sparse_1_0_expands_to_the_logical_file() {
+        // Holes at the start, middle, and end; the real path is nested
+        // and the mode carries setuid, which must be stripped like a
+        // regular file's.
+        let base = temp("pax-sparse");
+        let stored = gnu_sparse_stored(&[(4, b"HELLO"), (20, b"WORLD!")], 30);
+        let layer = sparse_layer("1", "0", "sub/big", "30", 0o4755, stored);
         let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
-        let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
-        assert!(err.to_string().contains("GNU sparse"), "{err}");
-        assert!(err.to_string().contains("big"), "{err}");
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        let mut logical = vec![0u8; 30];
+        logical[4..9].copy_from_slice(b"HELLO");
+        logical[20..26].copy_from_slice(b"WORLD!");
+        assert_eq!(std::fs::read(out.rootfs.join("sub/big")).unwrap(), logical);
         assert!(
-            !base.join("rootfs/GNUSparseFile.1234").exists(),
+            !out.rootfs.join("GNUSparseFile.1234").exists(),
             "dummy sparse path must not be created"
         );
+        let mode = std::fs::metadata(out.rootfs.join("sub/big"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o755, "setuid bit must be stripped");
         std::fs::remove_dir_all(&base).unwrap();
+
+        // The comma form (offset,size lines, empty-line terminator,
+        // chunks immediately after) expands the same way.
+        let base = temp("pax-sparse-comma");
+        let stored = b"4,5\n20,6\n\nHELLOWORLD!".to_vec();
+        let layer = sparse_layer("1", "0", "big", "30", 0o644, stored);
+        let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        assert_eq!(std::fs::read(out.rootfs.join("big")).unwrap(), logical);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn pax_gnu_sparse_malformed_map_is_refused() {
+        // Each stored form is malformed a different way; none may land
+        // a file at the real or the dummy path.
+        for (tag, stored) in [
+            // Overlapping fragments.
+            (
+                "overlap",
+                gnu_sparse_stored(&[(4, b"HELLO"), (8, b"WORLD!")], 30),
+            ),
+            // Out of order.
+            (
+                "order",
+                gnu_sparse_stored(&[(20, b"WORLD!"), (4, b"HELLO")], 30),
+            ),
+            // Fragment extends past realsize.
+            ("past-end", gnu_sparse_stored(&[(28, b"HELLO")], 30)),
+            // Map promises 5 stored bytes, data holds 3.
+            ("truncated", {
+                let mut stored = gnu_sparse_stored(&[(4, b"HELLO")], 30);
+                stored.truncate(stored.len() - 2);
+                stored
+            }),
+            // Extra stored bytes the map does not describe.
+            ("extra", {
+                let mut stored = gnu_sparse_stored(&[(4, b"HELLO")], 30);
+                stored.extend_from_slice(b"junk");
+                stored
+            }),
+        ] {
+            let base = temp(&format!("pax-sparse-{tag}"));
+            let layer = sparse_layer("1", "0", "big", "30", 0o644, stored);
+            let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+            let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
+            assert!(err.to_string().contains("GNU sparse"), "{tag}: {err}");
+            assert!(err.to_string().contains("big"), "{tag}: {err}");
+            assert!(!base.join("rootfs/big").exists(), "{tag} created big");
+            assert!(
+                !base.join("rootfs/GNUSparseFile.1234").exists(),
+                "{tag} created the dummy path"
+            );
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
+    #[test]
+    fn pax_gnu_sparse_non_1_0_is_still_refused() {
+        for (tag, major, minor) in [("v01", "0", "1"), ("v11", "1", "1")] {
+            let base = temp(&format!("pax-sparse-{tag}"));
+            let stored = gnu_sparse_stored(&[(4, b"HELLO")], 30);
+            let layer = sparse_layer(major, minor, "big", "30", 0o644, stored);
+            let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+            let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
+            assert!(err.to_string().contains("GNU sparse"), "{tag}: {err}");
+            assert!(err.to_string().contains("not 1.0"), "{tag}: {err}");
+            assert!(!base.join("rootfs/big").exists(), "{tag} created big");
+            assert!(
+                !base.join("rootfs/GNUSparseFile.1234").exists(),
+                "{tag} created the dummy path"
+            );
+            std::fs::remove_dir_all(&base).unwrap();
+        }
     }
 
     #[test]
