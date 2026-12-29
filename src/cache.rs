@@ -729,9 +729,12 @@ impl ImageCache {
         if !dir.exists() {
             return Ok(0);
         }
-        let mut total = 0;
+        let mut total: u64 = 0;
         for entry in std::fs::read_dir(&dir)? {
-            total += entry?.metadata().map(|m| m.len()).unwrap_or(0);
+            // Saturating: file lengths are image-controlled (sparse
+            // files), so the sum can exceed u64::MAX; wrapping would
+            // make an over-cap cache look under cap.
+            total = total.saturating_add(entry?.metadata().map(|m| m.len()).unwrap_or(0));
         }
         Ok(total)
     }
@@ -765,8 +768,17 @@ impl ImageCache {
         }
         let mut stack = vec![rootfs];
         while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir)? {
-                let entry = entry?;
+            // Skip a subdirectory that cannot be read instead of
+            // failing eviction: the unpacker applies image directory
+            // modes verbatim, so a mode-000 directory in a layer
+            // would otherwise make evict() (and ensure() after a
+            // successful store) fail for a non-root agent. The
+            // unreadable subtree is undercounted, which only delays
+            // its eviction.
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
                 let Ok(metadata) = entry.metadata() else {
                     continue;
                 };
@@ -777,10 +789,12 @@ impl ImageCache {
                     stack.push(entry.path());
                 } else if metadata.is_file() {
                     if counted.insert((metadata.dev(), metadata.ino())) {
-                        total += metadata.len();
+                        // Saturating, as in blob_store_bytes: sparse
+                        // rootfs files can sum past u64::MAX.
+                        total = total.saturating_add(metadata.len());
                     }
                 } else if metadata.file_type().is_symlink() {
-                    total += metadata.len();
+                    total = total.saturating_add(metadata.len());
                 }
             }
         }
@@ -1502,6 +1516,75 @@ mod tests {
         // And a cap at exactly the counted total evicts nothing.
         let capped = ImageCache::new(dir.join("cache")).with_max_bytes(Some(before));
         assert!(capped.evict(&BTreeSet::new()).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_saturates_on_sparse_rootfs_lengths_that_overflow_u64() {
+        let fixture = Fixture::new();
+        let layer = oci::single_file_tar("hello", b"sparse bytes\n").unwrap();
+        route_image(&fixture, "owner/app", &image_parts(&layer, "/hello"));
+        let dir = temp_dir("evict-overflow");
+        let cache = ImageCache::new(dir.join("cache"));
+        let image = cache
+            .ensure(
+                &fixture,
+                &reference("owner/app"),
+                PullPolicy::IfNotPresent,
+                None,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        // Image-controlled sparse lengths (the unpacker set_len()s
+        // GNU sparse entries) whose sum overflows u64: a wrapping
+        // sum would look under cap and disable eviction, a checked
+        // sum would panic in debug builds.
+        for name in ["sparse-a", "sparse-b", "sparse-c"] {
+            let file = std::fs::File::create(image.rootfs.join(name)).unwrap();
+            file.set_len(i64::MAX as u64).unwrap();
+        }
+        assert_eq!(cache.cache_bytes().unwrap(), u64::MAX);
+        let capped = ImageCache::new(dir.join("cache")).with_max_bytes(Some(u64::MAX - 1));
+        let evicted = capped.evict(&BTreeSet::new()).unwrap();
+        assert_eq!(evicted, vec![image.manifest_digest.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_tolerates_an_unreadable_rootfs_subdirectory() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root bypasses DAC checks, so a mode-000 directory is
+            // still readable and this scenario cannot be reproduced.
+            return;
+        }
+        let fixture = Fixture::new();
+        let layer = oci::single_file_tar("hello", b"locked bytes\n").unwrap();
+        route_image(&fixture, "owner/app", &image_parts(&layer, "/hello"));
+        let dir = temp_dir("evict-unreadable");
+        let cache = ImageCache::new(dir.join("cache"));
+        let image = cache
+            .ensure(
+                &fixture,
+                &reference("owner/app"),
+                PullPolicy::IfNotPresent,
+                None,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        // An image shipping a mode-000 directory: accounting must
+        // skip the unreadable subtree, not fail eviction.
+        let locked = image.rootfs.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("secret"), b"secret\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let counted = cache.cache_bytes().unwrap();
+        assert!(counted > cache.blob_store_bytes().unwrap());
+        let capped = ImageCache::new(dir.join("cache")).with_max_bytes(Some(counted));
+        assert!(capped.evict(&BTreeSet::new()).unwrap().is_empty());
+        // Restore permissions so cleanup can remove the tree.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
