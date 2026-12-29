@@ -164,6 +164,15 @@ pub struct UnpackedImage {
     /// created (creating them needs privileges and the runtime provides
     /// its own /dev): counted so callers can report the loss.
     pub skipped_special_files: usize,
+    /// Entries whose declared uid/gid could not be applied (the unpacker
+    /// lacked the privilege to chown to them): counted so a degraded
+    /// unpack is never silently reported as a faithful one.
+    pub dropped_ownership: usize,
+    /// Extended attributes that were not applied: every `security.*`
+    /// attribute (dropped by policy, see [`unpack_layout`]) plus any
+    /// attribute the kernel refused for lack of privilege or filesystem
+    /// support (e.g. `user.*` on a symlink, which Linux forbids).
+    pub dropped_xattrs: usize,
 }
 
 fn invalid(msg: String) -> io::Error {
@@ -452,14 +461,28 @@ struct SparseFile {
     realsize: u64,
 }
 
-/// Collects the `GNU.sparse.*` pax keys of an entry. `Ok(None)` when the
-/// entry is not sparse; a sparse entry that is not version 1.0, or is
-/// missing a required key, or carries a key this unpacker does not
-/// understand, is refused loudly instead of being unpacked as a plain
-/// file at the dummy path with corrupt content.
-fn sparse_pax(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<Option<SparseFile>> {
+/// The pax-carried metadata of one entry beyond the ustar header: an
+/// optional GNU sparse description, the `SCHILY.xattr.*` extended
+/// attributes, and `uid`/`gid` overrides of the header fields.
+#[derive(Default)]
+struct EntryPax {
+    sparse: Option<SparseFile>,
+    xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    uid: Option<u64>,
+    gid: Option<u64>,
+}
+
+/// Collects the pax keys of an entry this unpacker acts on. The sparse
+/// part is `None` when the entry is not sparse; a sparse entry that is
+/// not version 1.0, or is missing a required key, or carries a sparse
+/// key this unpacker does not understand, is refused loudly instead of
+/// being unpacked as a plain file at the dummy path with corrupt
+/// content. A malformed `SCHILY.xattr.*` name or `uid`/`gid` value is
+/// likewise an unpack error, never a panic or a silent drop.
+fn entry_pax(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<EntryPax> {
+    let mut out = EntryPax::default();
     let Some(pax) = entry.pax_extensions()? else {
-        return Ok(None);
+        return Ok(out);
     };
     let mut major = None;
     let mut minor = None;
@@ -469,6 +492,26 @@ fn sparse_pax(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<Option<Sparse
     for ext in pax {
         let ext = ext?;
         let key = ext.key_bytes();
+        if let Some(name) = key.strip_prefix(b"SCHILY.xattr.") {
+            validate_xattr_name(name)?;
+            out.xattrs.push((name.to_vec(), ext.value_bytes().to_vec()));
+            continue;
+        }
+        if key == b"uid" || key == b"gid" {
+            let value = parse_sparse_number(ext.value_bytes()).ok_or_else(|| {
+                invalid(format!(
+                    "pax {} {:?} is not a decimal id; refusing to unpack it",
+                    String::from_utf8_lossy(key),
+                    String::from_utf8_lossy(ext.value_bytes())
+                ))
+            })?;
+            if key == b"uid" {
+                out.uid = Some(value);
+            } else {
+                out.gid = Some(value);
+            }
+            continue;
+        }
         if !key.starts_with(b"GNU.sparse.") {
             continue;
         }
@@ -489,7 +532,7 @@ fn sparse_pax(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<Option<Sparse
         }
     }
     if !sparse {
-        return Ok(None);
+        return Ok(out);
     }
     let shown = name
         .as_deref()
@@ -523,7 +566,33 @@ fn sparse_pax(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<Option<Sparse
                  refusing to unpack it"
             ))
         })?;
-    Ok(Some(SparseFile { name, realsize }))
+    out.sparse = Some(SparseFile { name, realsize });
+    Ok(out)
+}
+
+/// An xattr name as Linux spells it: `<namespace>.<name>`, both parts
+/// non-empty, the namespace lowercase ASCII, and no NUL anywhere (the
+/// name crosses to the kernel as a C string). Anything else in a pax
+/// header is malformed input, refused before it reaches a syscall.
+fn validate_xattr_name(name: &[u8]) -> io::Result<()> {
+    let ok = match name.iter().position(|&b| b == b'.') {
+        Some(dot) => {
+            dot > 0
+                && dot + 1 < name.len()
+                && name[..dot].iter().all(|b| b.is_ascii_lowercase())
+                && !name.contains(&0)
+        }
+        None => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "pax SCHILY.xattr name {:?} is not a valid <namespace>.<name>; \
+             refusing to unpack it",
+            String::from_utf8_lossy(name)
+        )))
+    }
 }
 
 /// Strict decimal for sparse map numbers and `GNU.sparse.realsize`:
@@ -652,21 +721,141 @@ fn sparse_fragments<'a>(
     Ok(fragments)
 }
 
+/// Whether `e` is the kernel refusing metadata for lack of privilege
+/// or filesystem support, as opposed to a real failure.
+fn is_privilege_refusal(e: &io::Error) -> bool {
+    // EPERM=1, EACCES=13, ENOTSUP/EOPNOTSUPP=95 on Linux; spelled out
+    // so this module needs no libc on non-Linux targets.
+    matches!(e.raw_os_error(), Some(1 | 13 | 95))
+}
+
+/// `lchown(2)`: change ownership without following symlinks.
+#[cfg(target_os = "linux")]
+fn lchown(path: &Path, uid: u64, gid: u64) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid(format!("path {} contains a NUL byte", path.display())))?;
+    let uid =
+        libc::uid_t::try_from(uid).map_err(|_| invalid(format!("uid {uid} does not fit uid_t")))?;
+    let gid =
+        libc::gid_t::try_from(gid).map_err(|_| invalid(format!("gid {gid} does not fit gid_t")))?;
+    // SAFETY: cpath is a NUL-terminated C string that outlives the call.
+    if unsafe { libc::lchown(cpath.as_ptr(), uid, gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Non-Linux dev targets have no libc dependency (fleetr-runtime#13);
+/// ownership is left as the unpacker's own and counted as dropped
+/// through the same EPERM path as a privilege refusal.
+#[cfg(not(target_os = "linux"))]
+fn lchown(_path: &Path, _uid: u64, _gid: u64) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(1)) // EPERM
+}
+
+/// `lsetxattr(2)`: set an extended attribute without following symlinks.
+#[cfg(target_os = "linux")]
+fn lsetxattr(path: &Path, name: &[u8], value: &[u8]) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid(format!("path {} contains a NUL byte", path.display())))?;
+    // validate_xattr_name has already rejected NUL in the name.
+    let cname = std::ffi::CString::new(name)
+        .map_err(|_| invalid("xattr name contains a NUL byte".into()))?;
+    // SAFETY: cpath/cname are NUL-terminated C strings and value points
+    // to value.len() readable bytes; all outlive the call.
+    let rc = unsafe {
+        libc::lsetxattr(
+            cpath.as_ptr(),
+            cname.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// See the non-Linux `lchown`: xattrs degrade to a dropped count.
+#[cfg(not(target_os = "linux"))]
+fn lsetxattr(_path: &Path, _name: &[u8], _value: &[u8]) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(95)) // ENOTSUP
+}
+
+/// Metadata of one directory entry, applied after all layers.
+struct DirMeta {
+    mode: u32,
+    uid: u64,
+    gid: u64,
+    xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
 struct Unpacker {
     root: PathBuf,
-    /// Directory modes to apply after all layers (deepest last wins per
-    /// path), deferred so a read-only dir does not block later entries.
-    dir_modes: BTreeMap<PathBuf, u32>,
+    /// Directory metadata to apply after all layers (deepest last wins
+    /// per path), deferred so a read-only or foreign-owned dir does not
+    /// block later entries unpacking into it, and so children written
+    /// by later layers cannot disturb it.
+    dir_meta: BTreeMap<PathBuf, DirMeta>,
     skipped_special_files: usize,
+    dropped_ownership: usize,
+    dropped_xattrs: usize,
 }
 
 impl Unpacker {
-    /// Drops deferred modes for `path` and everything under it. Called
-    /// when a whiteout or a replacement removes a directory a lower
-    /// layer gave an explicit mode, so the stale mode is not applied to
-    /// whatever (if anything) takes its place.
-    fn forget_dir_modes(&mut self, path: &Path) {
-        self.dir_modes.retain(|dir, _| !dir.starts_with(path));
+    /// Drops deferred metadata for `path` and everything under it.
+    /// Called when a whiteout or a replacement removes a directory a
+    /// lower layer gave explicit metadata, so the stale metadata is not
+    /// applied to whatever (if anything) takes its place.
+    fn forget_dir_meta(&mut self, path: &Path) {
+        self.dir_meta.retain(|dir, _| !dir.starts_with(path));
+    }
+
+    /// Applies an entry's declared uid/gid and xattrs to `path`
+    /// without following symlinks (`lchown`/`lsetxattr` semantics).
+    ///
+    /// Policy: `security.*` attributes are never applied — file
+    /// capabilities, SELinux labels and friends are privilege/label
+    /// planting, the same concern that strips setuid/setgid — and are
+    /// counted in `dropped_xattrs`. Ownership or an attribute the
+    /// kernel refuses for lack of privilege or filesystem support
+    /// (EPERM/EACCES/ENOTSUP: a non-root unpacker chowning to a foreign
+    /// uid, `user.*` on a symlink, a filesystem without xattrs)
+    /// degrades instead of failing the whole unpack, matching how
+    /// special files are skipped, and is counted the same way; every
+    /// other error fails the unpack.
+    fn apply_ownership_xattrs(
+        &mut self,
+        path: &Path,
+        uid: u64,
+        gid: u64,
+        xattrs: &[(Vec<u8>, Vec<u8>)],
+    ) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        if u64::from(meta.uid()) != uid || u64::from(meta.gid()) != gid {
+            match lchown(path, uid, gid) {
+                Ok(()) => {}
+                Err(e) if is_privilege_refusal(&e) => self.dropped_ownership += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        for (name, value) in xattrs {
+            if name.starts_with(b"security.") {
+                self.dropped_xattrs += 1;
+                continue;
+            }
+            match lsetxattr(path, name, value) {
+                Ok(()) => {}
+                Err(e) if is_privilege_refusal(&e) => self.dropped_xattrs += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     fn apply_whiteout(&mut self, parent: &[PathBuf], name: &[u8]) -> io::Result<bool> {
@@ -679,7 +868,7 @@ impl Unpacker {
             };
             for entry in std::fs::read_dir(&dir)? {
                 let path = entry?.path();
-                self.forget_dir_modes(&path);
+                self.forget_dir_meta(&path);
                 remove_tree(&path)?;
             }
             return Ok(true);
@@ -695,7 +884,7 @@ impl Unpacker {
                 return Ok(true); // victim's parent does not exist: no-op
             };
             let path = dir.join(OsStr::from_bytes(victim));
-            self.forget_dir_modes(&path);
+            self.forget_dir_meta(&path);
             remove_tree(&path)?;
             return Ok(true);
         }
@@ -732,8 +921,9 @@ impl Unpacker {
                 // entry.*_bytes(), not header.*_bytes(): only the entry
                 // accessors apply pax/GNU long-name records, which real
                 // layers use for paths over 100 bytes.
-                let sparse = sparse_pax(&mut entry)?;
-                let raw_path = match &sparse {
+                let pax = entry_pax(&mut entry)?;
+                let sparse = &pax.sparse;
+                let raw_path = match sparse {
                     // The real path, not the dummy header name; it goes
                     // through the same safe_components check below.
                     Some(sparse) => sparse.name.clone(),
@@ -749,9 +939,12 @@ impl Unpacker {
                 }
                 // Modes are preserved except setuid/setgid, which are stripped:
                 // an image must not plant a setuid binary in the rootfs.
-                // shortcut: ownership and xattrs (incl. file capabilities) are
-                // dropped; revisit if an image needs them.
+                // Ownership and xattrs are applied by
+                // `apply_ownership_xattrs` (which drops `security.*`,
+                // including file capabilities, by the same reasoning).
                 let mode = header.mode().unwrap_or(0o644) & 0o7777 & !0o6000;
+                let uid = pax.uid.or_else(|| header.uid().ok()).unwrap_or(0);
+                let gid = pax.gid.or_else(|| header.gid().ok()).unwrap_or(0);
                 let kind = header.entry_type();
                 if sparse.is_some()
                     && !kind.is_file()
@@ -786,7 +979,7 @@ impl Unpacker {
                             }
                         }
                         Ok(_) => {
-                            self.forget_dir_modes(&dir);
+                            self.forget_dir_meta(&dir);
                             remove_tree(&dir)?;
                             std::fs::create_dir(&dir)?;
                         }
@@ -795,7 +988,15 @@ impl Unpacker {
                         }
                         Err(e) => return Err(e),
                     }
-                    self.dir_modes.insert(dir, mode);
+                    self.dir_meta.insert(
+                        dir,
+                        DirMeta {
+                            mode,
+                            uid,
+                            gid,
+                            xattrs: pax.xattrs.clone(),
+                        },
+                    );
                 } else if kind.is_file()
                     || kind == tar::EntryType::Continuous
                     || kind == tar::EntryType::GNUSparse
@@ -805,7 +1006,7 @@ impl Unpacker {
                     // (holes as zeros).
                     let dir = create_parents(&self.root, parent)?;
                     let path = dir.join(name);
-                    self.forget_dir_modes(&path);
+                    self.forget_dir_meta(&path);
                     remove_tree(&path)?;
                     if let Some(sparse) = &sparse {
                         // Validate the whole map against the stored data
@@ -833,6 +1034,7 @@ impl Unpacker {
                         let mut file = std::fs::File::create(&path)?;
                         io::copy(&mut entry, &mut file)?;
                     }
+                    self.apply_ownership_xattrs(&path, uid, gid, &pax.xattrs)?;
                     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
                 } else if kind == tar::EntryType::Symlink {
                     let raw_target = entry
@@ -842,9 +1044,10 @@ impl Unpacker {
                     let target = check_symlink_target(parent, &raw_target)?;
                     let dir = create_parents(&self.root, parent)?;
                     let path = dir.join(name);
-                    self.forget_dir_modes(&path);
+                    self.forget_dir_meta(&path);
                     remove_tree(&path)?;
                     std::os::unix::fs::symlink(&target, &path)?;
+                    self.apply_ownership_xattrs(&path, uid, gid, &pax.xattrs)?;
                 } else if kind == tar::EntryType::Link {
                     let raw_target = entry
                         .link_name_bytes()
@@ -878,9 +1081,19 @@ impl Unpacker {
                     }
                     let dir = create_parents(&self.root, parent)?;
                     let path = dir.join(name);
-                    self.forget_dir_modes(&path);
+                    self.forget_dir_meta(&path);
                     remove_tree(&path)?;
                     std::fs::hard_link(&src, &path)?;
+                    // A hardlink shares the source's inode, so its own
+                    // declared ownership/xattrs cannot be applied
+                    // without mutating the source entry too; the inode
+                    // keeps the source's metadata and any difference is
+                    // counted as dropped.
+                    use std::os::unix::fs::MetadataExt;
+                    if u64::from(meta.uid()) != uid || u64::from(meta.gid()) != gid {
+                        self.dropped_ownership += 1;
+                    }
+                    self.dropped_xattrs += pax.xattrs.len();
                 } else if matches!(
                     kind,
                     tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo
@@ -913,6 +1126,16 @@ impl Unpacker {
 /// and unpacks its layers (tar or tar+gzip, in order, whiteouts applied)
 /// into `rootfs_dir` (created if missing; expected to be fresh). Returns
 /// the rootfs path and the image config's Entrypoint/Cmd/Env/WorkingDir.
+///
+/// Ownership (tar header uid/gid, pax `uid`/`gid` overriding) and
+/// `SCHILY.xattr.*` extended attributes are applied to files,
+/// directories and symlinks without following symlinks, except
+/// `security.*` attributes (including `security.capability`), which
+/// are dropped by policy like setuid/setgid bits. Metadata the kernel
+/// refuses for lack of privilege or filesystem support degrades to a
+/// count in the result instead of failing the unpack; see
+/// [`UnpackedImage::dropped_ownership`] and
+/// [`UnpackedImage::dropped_xattrs`].
 ///
 /// Extraction is path-traversal-proof: absolute or `..` entry paths,
 /// relative symlink targets and hardlink targets escaping the rootfs,
@@ -952,8 +1175,10 @@ pub fn unpack_layout(layout_dir: &Path, rootfs_dir: &Path) -> io::Result<Unpacke
     let root = std::fs::canonicalize(rootfs_dir)?;
     let mut unpacker = Unpacker {
         root: root.clone(),
-        dir_modes: BTreeMap::new(),
+        dir_meta: BTreeMap::new(),
         skipped_special_files: 0,
+        dropped_ownership: 0,
+        dropped_xattrs: 0,
     };
     for layer in &layers {
         let media = layer["mediaType"].as_str().unwrap_or_default();
@@ -969,18 +1194,19 @@ pub fn unpack_layout(layout_dir: &Path, rootfs_dir: &Path) -> io::Result<Unpacke
         let data = read_blob(layout_dir, layer, "layer")?;
         unpacker.unpack_layer(&data, gzip)?;
     }
-    // Deferred directory modes, deepest first so a read-only parent does
-    // not block chmod of its children.
-    let mut dirs: Vec<_> = unpacker.dir_modes.into_iter().collect();
+    // Deferred directory metadata, deepest first so a read-only parent
+    // does not block applying metadata to its children.
+    let mut dirs: Vec<_> = std::mem::take(&mut unpacker.dir_meta).into_iter().collect();
     dirs.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
-    for (dir, mode) in dirs {
+    for (dir, meta) in dirs {
         // A later layer may have removed or replaced the directory
-        // (whiteout, file, symlink). Only chmod a path that is still a
+        // (whiteout, file, symlink). Only touch a path that is still a
         // real directory: set_permissions follows symlinks, so chmodding
         // a planted `d -> /etc/...` would hit a host file.
         match std::fs::symlink_metadata(&dir) {
             Ok(m) if m.is_dir() => {
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))?;
+                unpacker.apply_ownership_xattrs(&dir, meta.uid, meta.gid, &meta.xattrs)?;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(meta.mode))?;
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -991,6 +1217,8 @@ pub fn unpack_layout(layout_dir: &Path, rootfs_dir: &Path) -> io::Result<Unpacke
         rootfs: root,
         config: image_config,
         skipped_special_files: unpacker.skipped_special_files,
+        dropped_ownership: unpacker.dropped_ownership,
+        dropped_xattrs: unpacker.dropped_xattrs,
     })
 }
 
@@ -1190,6 +1418,255 @@ mod reader_tests {
         assert_eq!(out.config.env, ["PATH=/usr/bin", "A=1"]);
         assert_eq!(out.config.working_dir, "/srv");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// One raw entry with declared ownership and pax records, for the
+    /// ownership/xattr tests the plain `Entry` builder cannot express.
+    struct MetaEntry {
+        name: &'static str,
+        mode: u32,
+        kind: u8,
+        link: &'static str,
+        data: &'static [u8],
+        uid: u32,
+        gid: u32,
+        pax: &'static [(&'static str, &'static str)],
+    }
+
+    fn tar_meta(entries: &[MetaEntry]) -> Vec<u8> {
+        fn header(out: &mut Vec<u8>, e: &MetaEntry, data: &[u8]) {
+            let mut h = [0u8; 512];
+            let mut put = |off: usize, b: &[u8]| h[off..off + b.len()].copy_from_slice(b);
+            put(0, e.name.as_bytes());
+            put(100, format!("{:07o}\0", e.mode).as_bytes());
+            put(108, format!("{:07o}\0", e.uid).as_bytes());
+            put(116, format!("{:07o}\0", e.gid).as_bytes());
+            put(124, format!("{:011o}\0", data.len()).as_bytes());
+            put(136, b"00000000000\0");
+            put(148, b"        ");
+            put(156, &[e.kind]);
+            put(157, e.link.as_bytes());
+            put(257, b"ustar\0");
+            put(263, b"00");
+            let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+            h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            out.extend_from_slice(&h);
+            out.extend_from_slice(data);
+            out.resize(out.len().next_multiple_of(512), 0);
+        }
+        let mut out = Vec::new();
+        for e in entries {
+            if !e.pax.is_empty() {
+                let mut pax = Vec::new();
+                for (k, v) in e.pax {
+                    pax.extend_from_slice(pax_record(k, v));
+                }
+                let pax_entry = MetaEntry {
+                    name: "PaxHeaders/meta",
+                    mode: 0o644,
+                    kind: b'x',
+                    link: "",
+                    data: b"",
+                    uid: 0,
+                    gid: 0,
+                    pax: &[],
+                };
+                header(&mut out, &pax_entry, &pax);
+            }
+            header(&mut out, e, e.data);
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    /// `lgetxattr(2)` for assertions; `None` when the attribute is absent.
+    #[cfg(target_os = "linux")]
+    fn get_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let cname = std::ffi::CString::new(name).unwrap();
+        // SAFETY: both C strings outlive the calls; the buffer is sized
+        // by the first call and only written up to its length.
+        let len =
+            unsafe { libc::lgetxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+        if len < 0 {
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENODATA),
+                "lgetxattr {name} on {}",
+                path.display()
+            );
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let got = unsafe {
+            libc::lgetxattr(
+                cpath.as_ptr(),
+                cname.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        assert_eq!(got, len, "lgetxattr {name} on {}", path.display());
+        Some(buf)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xattr_and_ownership_are_applied_and_security_xattrs_dropped() {
+        // Layer 1 declares non-root ownership and user.* xattrs on a
+        // directory, a setuid file and a symlink, plus security.*
+        // attributes that must be dropped; layer 2 writes another file
+        // into the directory, whose deferred metadata must survive it.
+        let base = temp("xattr-ownership");
+        // SAFETY: geteuid/getegid take no arguments and cannot fail.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let layer1 = gz(&tar_meta(&[
+            MetaEntry {
+                name: "app/",
+                mode: 0o750,
+                kind: b'5',
+                link: "",
+                data: b"",
+                uid: 1001,
+                gid: 1002,
+                pax: &[
+                    ("SCHILY.xattr.user.dir", "dv"),
+                    ("SCHILY.xattr.security.capability", "cap"),
+                ],
+            },
+            MetaEntry {
+                name: "app/run",
+                mode: 0o4755,
+                kind: b'0',
+                link: "",
+                data: b"bin",
+                uid: 1001,
+                gid: 1002,
+                pax: &[
+                    ("SCHILY.xattr.user.file", "fv"),
+                    ("SCHILY.xattr.security.capability", "cap"),
+                    ("SCHILY.xattr.security.selinux", "ctx"),
+                ],
+            },
+            MetaEntry {
+                name: "app/link",
+                mode: 0o777,
+                kind: b'2',
+                link: "run",
+                data: b"",
+                uid: 1003,
+                gid: 1004,
+                // Linux forbids user.* on symlinks; it must degrade to
+                // a dropped count, not fail the unpack.
+                pax: &[("SCHILY.xattr.user.link", "lv")],
+            },
+        ]));
+        let layer2 = gz(&tar_meta(&[MetaEntry {
+            name: "app/other",
+            mode: 0o644,
+            kind: b'0',
+            link: "",
+            data: b"upper",
+            uid: euid,
+            gid: egid,
+            pax: &[],
+        }]));
+        let dir = layout(
+            &base,
+            &[
+                (LAYER_GZIP_MEDIA_TYPE, layer1),
+                (LAYER_GZIP_MEDIA_TYPE, layer2),
+            ],
+            json!({}),
+        );
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        let root = &out.rootfs;
+        assert_eq!(get_xattr(&root.join("app"), "user.dir").unwrap(), b"dv");
+        assert_eq!(
+            get_xattr(&root.join("app/run"), "user.file").unwrap(),
+            b"fv"
+        );
+        assert_eq!(get_xattr(&root.join("app"), "security.capability"), None);
+        assert_eq!(
+            get_xattr(&root.join("app/run"), "security.capability"),
+            None
+        );
+        assert_eq!(get_xattr(&root.join("app/run"), "security.selinux"), None);
+        assert_eq!(get_xattr(&root.join("app/link"), "user.link"), None);
+        // 3 security.* by policy + user.link refused by the kernel.
+        assert_eq!(out.dropped_xattrs, 4);
+        let file_mode = std::fs::metadata(root.join("app/run"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(file_mode & 0o7777, 0o755, "setuid bit must be stripped");
+        let dir_meta = std::fs::metadata(root.join("app")).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o7777, 0o750);
+        if euid == 0 {
+            // Ownership can only be asserted where chown is permitted;
+            // elsewhere the same entries must show up as dropped.
+            assert_eq!((dir_meta.uid(), dir_meta.gid()), (1001, 1002));
+            let file_meta = std::fs::metadata(root.join("app/run")).unwrap();
+            assert_eq!((file_meta.uid(), file_meta.gid()), (1001, 1002));
+            let link_meta = std::fs::symlink_metadata(root.join("app/link")).unwrap();
+            assert_eq!((link_meta.uid(), link_meta.gid()), (1003, 1004));
+            assert_eq!(out.dropped_ownership, 0);
+        } else {
+            assert_eq!(out.dropped_ownership, 3, "dir, file and symlink");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xattr_pax_uid_gid_override_the_header() {
+        let base = temp("xattr-pax-uid");
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let layer = gz(&tar_meta(&[MetaEntry {
+            name: "f",
+            mode: 0o644,
+            kind: b'0',
+            link: "",
+            data: b"x",
+            uid: 0,
+            gid: 0,
+            pax: &[("uid", "1005"), ("gid", "1006")],
+        }]));
+        let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+        let out = unpack_layout(&dir, &base.join("rootfs")).unwrap();
+        if euid == 0 {
+            let meta = std::fs::metadata(out.rootfs.join("f")).unwrap();
+            assert_eq!((meta.uid(), meta.gid()), (1005, 1006));
+            assert_eq!(out.dropped_ownership, 0);
+        } else {
+            assert_eq!(out.dropped_ownership, 1);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn malformed_xattr_name_is_an_unpack_error() {
+        for bad in ["SCHILY.xattr.nodot", "SCHILY.xattr.", "SCHILY.xattr.user."] {
+            let base = temp("xattr-malformed");
+            let pax: &'static [(&'static str, &'static str)] =
+                Box::leak(vec![(bad, "v")].into_boxed_slice());
+            let layer = gz(&tar_meta(&[MetaEntry {
+                name: "f",
+                mode: 0o644,
+                kind: b'0',
+                link: "",
+                data: b"x",
+                uid: 0,
+                gid: 0,
+                pax,
+            }]));
+            let dir = layout(&base, &[(LAYER_GZIP_MEDIA_TYPE, layer)], json!({}));
+            let err = unpack_layout(&dir, &base.join("rootfs")).unwrap_err();
+            assert!(err.to_string().contains("SCHILY.xattr"), "{bad}: {err}");
+            std::fs::remove_dir_all(&base).unwrap();
+        }
     }
 
     #[test]
@@ -1691,7 +2168,7 @@ mod reader_tests {
 
     #[test]
     fn whiteout_then_implicit_recreate_does_not_inherit_stale_dir_mode() {
-        // The one case only forget_dir_modes protects: layer 2 whiteouts
+        // The one case only forget_dir_meta protects: layer 2 whiteouts
         // `d` and recreates it implicitly via `d/g` (no explicit `d/`
         // entry), so the recreated dir must not get layer 1's 0751.
         let base = temp("whiteout-recreate");
