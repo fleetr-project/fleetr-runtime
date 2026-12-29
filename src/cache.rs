@@ -14,9 +14,12 @@
 //! A second pull of a cached reference under [`PullPolicy::IfNotPresent`]
 //! performs no network fetch at all; under [`PullPolicy::Always`] it
 //! re-fetches the manifest (a tag may have moved) but reuses cached
-//! blobs. Concurrent pulls serialize on a lock file, so two starts of
-//! the same image deduplicate into one download and the second caller
-//! gets the cache hit. A size cap evicts least-recently-used images,
+//! blobs. Concurrent pulls of the same reference serialize on a
+//! per-reference lock file, so two starts of the same image
+//! deduplicate into one download and the second caller gets the cache
+//! hit, while pulls of different references fetch in parallel; only
+//! the short store mutation (lookup/touch, store, evict) serializes
+//! on the global cache lock. A size cap evicts least-recently-used images,
 //! never one the caller marks referenced (a running container's rootfs
 //! is its overlay lower layer and must not disappear).
 //!
@@ -27,10 +30,10 @@
 //! (and a direct Basic challenge) in [`crate::registry`], and are never
 //! sent over plaintext HTTP except to a loopback registry.
 //!
-//! shortcut: one lock serializes pulls of *different* images too, not
-//! just the same image; the agent starts containers sequentially, so
-//! revisit only if parallel starts ever matter. The size cap counts the
-//! blob store, not unpacked rootfs trees.
+//! shortcut: the size cap counts the blob store, not unpacked rootfs
+//! trees. Per-reference lock files are never deleted (see
+//! [`FileLock`]), so `locks/` grows by one small file per reference
+//! ever pulled, the same order as the `refs/` index.
 
 use crate::oci::{self, ImageConfig};
 use crate::registry::{pull_impl, ImageReference, PullError, Transport};
@@ -310,6 +313,22 @@ impl ImageCache {
             .join(format!("{}.json", &hash["sha256:".len()..]))
     }
 
+    /// Lock file serializing pulls of one reference. Keyed by the same
+    /// reference hash as [`Self::ref_path`], so the same reference
+    /// always contends on the same file across processes.
+    fn pull_lock_path(&self, reference: &ImageReference) -> PathBuf {
+        let hash = oci::digest(reference.to_string().as_bytes());
+        self.root
+            .join("locks")
+            .join(format!("pull-{}.lock", &hash["sha256:".len()..]))
+    }
+
+    /// The global store lock, held only around cache mutations
+    /// (lookup/touch, store, evict), never around a network fetch.
+    fn store_lock(&self) -> Result<FileLock, PullError> {
+        FileLock::acquire(&self.root.join("locks").join("cache.lock"))
+    }
+
     /// The cached image for `reference`, if a complete one is present.
     /// No network, no last-use update.
     pub fn lookup(&self, reference: &ImageReference) -> Option<CachedImage> {
@@ -351,8 +370,16 @@ impl ImageCache {
         now: u64,
     ) -> Result<CachedImage, PullError> {
         std::fs::create_dir_all(&self.root)?;
-        let _lock = FileLock::acquire(&self.root.join("locks"))?;
+        // Serialize pulls of this reference for the whole call: a
+        // concurrent same-reference caller waits, then observes the
+        // completed entry as a cache hit instead of fetching again.
+        // Different references hold different locks and fetch in
+        // parallel.
+        let _pull_lock = FileLock::acquire(&self.pull_lock_path(reference))?;
         if policy != PullPolicy::Always {
+            // Lookup + touch mutate shared metadata, so they take the
+            // global store lock; the fetch below does not.
+            let _store_lock = self.store_lock()?;
             if let Some(image) = self.lookup(reference) {
                 self.touch(&image.manifest_digest, now)?;
                 return Ok(image);
@@ -385,6 +412,10 @@ impl ImageCache {
                 return Err(e);
             }
         };
+        // Storing mutates the shared blob store, layouts, rootfs trees
+        // and metadata (two references can resolve to one manifest),
+        // so it serializes on the global store lock, as does eviction.
+        let _store_lock = self.store_lock()?;
         let stored = self.store(&tmp, reference, &pulled.manifest_digest, &pulled.blobs, now);
         let _ = std::fs::remove_dir_all(&tmp);
         let image = stored?;
@@ -400,7 +431,7 @@ impl ImageCache {
     /// digests, oldest first. Without a cap this does nothing.
     pub fn evict(&self, referenced: &BTreeSet<String>) -> Result<Vec<String>, PullError> {
         std::fs::create_dir_all(&self.root)?;
-        let _lock = FileLock::acquire(&self.root.join("locks"))?;
+        let _lock = self.store_lock()?;
         self.evict_locked(referenced)
     }
 
@@ -743,26 +774,29 @@ fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), PullE
     Ok(())
 }
 
-/// Cross-process lock: an OS advisory lock (`flock`) on `cache.lock`,
-/// held for the whole `ensure`/`evict`. Waiters block until the holder
-/// finishes, however long a pull takes, so concurrent starts of the
-/// same image always deduplicate instead of timing out. The kernel
-/// releases the lock if the holder crashes, so no stale-takeover
-/// heuristic is needed — and the lock file itself is never deleted:
-/// unlinking it would let a waiter lock a fresh inode while the holder
-/// still holds the old one.
+/// Cross-process lock: an OS advisory lock (`flock`) on one lock file
+/// (`cache.lock` for the global store lock, `pull-<hash>.lock` per
+/// reference). Waiters block until the holder finishes, however long
+/// a pull takes, so concurrent starts of the same image always
+/// deduplicate instead of timing out. The kernel releases the lock
+/// if the holder crashes, so no stale-takeover heuristic is needed —
+/// and the lock file itself is never deleted: unlinking it would let
+/// a waiter lock a fresh inode while the holder still holds the old
+/// one.
 struct FileLock {
     _file: std::fs::File,
 }
 
 impl FileLock {
-    fn acquire(dir: &Path) -> Result<Self, PullError> {
-        std::fs::create_dir_all(dir)?;
+    fn acquire(path: &Path) -> Result<Self, PullError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join("cache.lock"))?;
+            .open(path)?;
         file.lock()?;
         Ok(FileLock { _file: file })
     }
@@ -833,10 +867,55 @@ mod tests {
 
     type Recorded = (String, Vec<(String, String)>);
 
+    /// Rendezvous for manifest fetches: the first arrival waits until
+    /// a second arrives (both inside the fetch section at once) or a
+    /// timeout, so a lock that serializes different images fails the
+    /// test instead of deadlocking it.
+    struct ManifestGate {
+        state: Mutex<(usize, bool, bool)>, // arrivals, released by both, first timed out
+        condvar: std::sync::Condvar,
+    }
+
+    impl ManifestGate {
+        fn new() -> Self {
+            ManifestGate {
+                state: Mutex::new((0, false, false)),
+                condvar: std::sync::Condvar::new(),
+            }
+        }
+        fn arrive(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.0 += 1;
+            if state.2 {
+                return; // first already timed out alone; do not wait again
+            }
+            if state.0 >= 2 {
+                state.1 = true;
+                self.condvar.notify_all();
+                return;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !state.1 {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    // Timed out alone: serialized. A later arrival
+                    // must not retroactively count as parallel.
+                    state.2 = true;
+                    return;
+                };
+                state = self.condvar.wait_timeout(state, remaining).unwrap().0;
+            }
+        }
+        fn released_by_both(&self) -> bool {
+            self.state.lock().unwrap().1
+        }
+    }
+
     struct Fixture {
         routes: Mutex<BTreeMap<String, VecDeque<Response>>>,
         requests: Mutex<Vec<Recorded>>,
         delay: Duration,
+        manifest_gate: Option<std::sync::Arc<ManifestGate>>,
     }
 
     impl Fixture {
@@ -845,6 +924,7 @@ mod tests {
                 routes: Mutex::new(BTreeMap::new()),
                 requests: Mutex::new(Vec::new()),
                 delay: Duration::ZERO,
+                manifest_gate: None,
             }
         }
         fn route(&self, url: &str, response: Response) {
@@ -884,6 +964,11 @@ mod tests {
 
     impl Transport for Fixture {
         fn get(&self, url: &str, headers: &[(String, String)]) -> Result<Response, PullError> {
+            if let Some(gate) = &self.manifest_gate {
+                if url.contains("/manifests/") {
+                    gate.arrive();
+                }
+            }
             if !self.delay.is_zero() {
                 std::thread::sleep(self.delay);
             }
@@ -1132,6 +1217,54 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_pulls_of_different_images_fetch_in_parallel() {
+        // The gate releases only when both manifest fetches are in
+        // flight at once; under the old single global pull lock the
+        // first pull would wait out the gate timeout alone and
+        // released_by_both would stay false.
+        let gate = std::sync::Arc::new(ManifestGate::new());
+        let mut fixture = Fixture::new();
+        fixture.manifest_gate = Some(gate.clone());
+        let layer_a = oci::single_file_tar("a", b"a\n").unwrap();
+        let layer_b = oci::single_file_tar("b", b"b\n").unwrap();
+        route_image(&fixture, "owner/a", &image_parts(&layer_a, "/a"));
+        route_image(&fixture, "owner/b", &image_parts(&layer_b, "/b"));
+        let dir = temp_dir("parallel");
+        let cache = ImageCache::new(dir.join("cache"));
+        let (a, b) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                cache.ensure(
+                    &fixture,
+                    &reference("owner/a"),
+                    PullPolicy::IfNotPresent,
+                    None,
+                    &BTreeSet::new(),
+                )
+            });
+            let second = scope.spawn(|| {
+                cache.ensure(
+                    &fixture,
+                    &reference("owner/b"),
+                    PullPolicy::IfNotPresent,
+                    None,
+                    &BTreeSet::new(),
+                )
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!(
+            gate.released_by_both(),
+            "both fetches were inside the fetch section at the same time"
+        );
+        assert_ne!(a.manifest_digest, b.manifest_digest);
+        assert!(a.rootfs.join("a").exists());
+        assert!(b.rootfs.join("b").exists());
+        assert_eq!(fixture.count("/manifests/"), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cache_lock_waits_for_holder_and_ignores_leftover_lock_file() {
         let dir = temp_dir("lock");
         let locks = dir.join("locks");
@@ -1140,13 +1273,13 @@ mod tests {
         // not block or be "taken over" by age: only the OS lock counts.
         // The old create_new lock would wait out its 120s timeout here.
         std::fs::write(locks.join("cache.lock"), "99999\n").unwrap();
-        let held = FileLock::acquire(&locks).unwrap();
+        let held = FileLock::acquire(&locks.join("cache.lock")).unwrap();
 
         // While held, a second acquirer blocks (no timeout, no steal).
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter_dir = locks.clone();
         let waiter = std::thread::spawn(move || {
-            let _lock = FileLock::acquire(&waiter_dir).unwrap();
+            let _lock = FileLock::acquire(&waiter_dir.join("cache.lock")).unwrap();
             tx.send(()).unwrap();
         });
         assert!(
