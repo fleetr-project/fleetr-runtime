@@ -2064,6 +2064,109 @@ type ExecChildData = (
     Vec<*const libc::c_char>,
 );
 
+/// Upper bound for the brute-force fd sweep when neither
+/// `close_range` nor `/proc/self/fd` is available: closing every fd
+/// up to a huge `RLIMIT_NOFILE` (often 1M+) one by one would stall
+/// the exec child, so the sweep stops here. An inherited fd above
+/// this bound on such a host would still leak; that needs both a
+/// pre-5.9 kernel and no `/proc`, which the sweep below covers
+/// whenever `/proc` exists.
+const FD_SWEEP_CAP: i32 = 1 << 20;
+
+/// Close every fd above 3 (stdio plus the report pipe on fd 3).
+/// Runs between fork and exec: no allocation, no panics, only raw
+/// syscalls. `use_close_range` is false only in tests, to force
+/// the fallback a pre-5.9 kernel (no `close_range`, ENOSYS) takes.
+fn close_fds_above_report(use_close_range: bool) {
+    close_fds_above_report_in(use_close_range, b"/proc/self/fd\0");
+}
+
+/// `proc_fd_dir` must be NUL-terminated; tests point it at a
+/// nonexistent path to force the bounded `close` loop.
+fn close_fds_above_report_in(use_close_range: bool, proc_fd_dir: &[u8]) {
+    // SAFETY: syscall boundary for every call in this function.
+    // Pointers are to stack buffers or the caller's NUL-terminated
+    // path, alive for the duration of each call; fd numbers come
+    // from the kernel's own directory listing or a bounded range.
+    unsafe {
+        if use_close_range && libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0) == 0 {
+            return;
+        }
+        // Fallback 1: sweep /proc/self/fd. This also runs when
+        // close_range exists but refused (EINVAL on odd flags).
+        let dir_fd = libc::open(
+            proc_fd_dir.as_ptr().cast(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
+        if dir_fd >= 0 {
+            let mut swept = true;
+            let mut buf = [0u8; 4096];
+            'read: loop {
+                let n = libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len());
+                if n == 0 {
+                    break;
+                }
+                if n < 0 {
+                    swept = false;
+                    break;
+                }
+                let n = n as usize;
+                let mut off = 0usize;
+                while off < n {
+                    // linux_dirent64: u64 ino, i64 off, u16 reclen,
+                    // u8 type, char name[] (name starts at 19).
+                    if off + 19 > n {
+                        swept = false;
+                        break 'read;
+                    }
+                    let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+                    if reclen < 20 || off + reclen > n {
+                        swept = false;
+                        break 'read;
+                    }
+                    let name = &buf[off + 19..off + reclen];
+                    let mut fd: i32 = 0;
+                    let mut numeric = !name.is_empty() && name[0] != 0;
+                    for &b in name {
+                        if b == 0 {
+                            break;
+                        }
+                        if !b.is_ascii_digit() {
+                            numeric = false;
+                            break;
+                        }
+                        fd = fd.saturating_mul(10).saturating_add(i32::from(b - b'0'));
+                    }
+                    if numeric && fd > 3 && fd != dir_fd {
+                        libc::close(fd);
+                    }
+                    off += reclen;
+                }
+            }
+            libc::close(dir_fd);
+            if swept {
+                return;
+            }
+            // A partial sweep may have missed entries; fall
+            // through to the bounded loop, which is idempotent.
+        }
+        // Fallback 2: no usable /proc (e.g. not mounted in the
+        // container root we chrooted into). Close the whole range
+        // up to the fd limit, capped as documented on FD_SWEEP_CAP.
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        let cap = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            i32::try_from(limit.rlim_cur)
+                .unwrap_or(FD_SWEEP_CAP)
+                .min(FD_SWEEP_CAP)
+        } else {
+            FD_SWEEP_CAP
+        };
+        for fd in 4..cap {
+            libc::close(fd);
+        }
+    }
+}
+
 /// Runs in the forked exec child. Only raw syscalls on prepared
 /// data: no allocation, no locks (the parent may be multi-threaded).
 /// Never returns.
@@ -2194,10 +2297,10 @@ fn exec_child(data: &ExecChildData) -> ! {
             fail(6);
         }
         libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC);
-        // shortcut: close_range needs kernel >= 5.9; on older kernels
-        // it fails and inherited fds leak into the command. Revisit
-        // with a /proc/self/fd sweep if such a host must be supported.
-        libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0);
+        // The helper tries close_range (kernel >= 5.9) and falls
+        // back to a /proc/self/fd sweep, then a bounded close
+        // loop, so inherited fds do not leak on older kernels.
+        close_fds_above_report(true);
         // From here the report pipe is fd 3; `fail` still writes to
         // a.report_w, which now names a closed (or reused) fd, so
         // report execve failure on fd 3 directly.
@@ -2768,6 +2871,82 @@ mod tests {
         assert!(msg(10).contains("execve"), "{}", msg(10));
         let pos = |n: &str| STEPS.iter().position(|s| *s == n).unwrap();
         assert!(pos("mount /proc") < pos("pivot_root"));
+    }
+
+    /// fleetr-runtime#63: with `close_range` forced off (the
+    /// pre-5.9 kernel path), an inherited fd must not survive into
+    /// the exec'd command, while stdio and the report pipe on fd 3
+    /// keep working. Runs both fallbacks: the `/proc/self/fd`
+    /// sweep and, with a bogus proc path, the bounded close loop.
+    /// The old code ignored the `close_range` result, so fd 9
+    /// stayed open and the shell exited 9.
+    #[test]
+    fn fd_close_fallback_closes_inherited_fds_and_keeps_report_pipe() {
+        for proc_dir in [&b"/proc/self/fd\0"[..], &b"/nonexistent/fd\0"[..]] {
+            let mut report = [0i32; 2];
+            // SAFETY: syscall boundary; `report` is a live array.
+            assert_eq!(unsafe { libc::pipe(report.as_mut_ptr()) }, 0);
+            // SAFETY: syscall boundary; static NUL-terminated path.
+            let extra =
+                unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            assert!(extra >= 0);
+            // SAFETY: fork in a test; the child only makes raw
+            // syscalls and execs or _exits, never returning into
+            // the test harness.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                // SAFETY: syscall boundary in the forked child.
+                unsafe {
+                    libc::dup2(report[1], 3);
+                    libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC);
+                    libc::dup2(extra, 9);
+                    close_fds_above_report_in(false, proc_dir);
+                    // Report through fd 3 before exec closes it
+                    // (FD_CLOEXEC): K only if 0,1,2,3 are open
+                    // and the inherited fd 9 is already closed.
+                    let ok = [0, 1, 2, 3]
+                        .iter()
+                        .all(|&fd| libc::fcntl(fd, libc::F_GETFD) >= 0)
+                        && libc::fcntl(9, libc::F_GETFD) < 0;
+                    let byte = if ok { b'K' } else { b'F' };
+                    libc::write(3, [byte].as_ptr().cast(), 1);
+                    // Exit 9 if fd 9 leaked into the command.
+                    let script = c"(true >&9) 2>/dev/null; \
+                        if [ $? -eq 0 ]; then exit 9; fi; exit 0";
+                    let argv: [*const libc::c_char; 4] = [
+                        c"sh".as_ptr(),
+                        c"-c".as_ptr(),
+                        script.as_ptr(),
+                        std::ptr::null(),
+                    ];
+                    let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+                    libc::execve(c"/bin/sh".as_ptr(), argv.as_ptr(), envp.as_ptr());
+                    libc::_exit(127);
+                }
+            }
+            // SAFETY: syscall boundary; fds owned by this test.
+            unsafe {
+                libc::close(report[1]);
+                libc::close(extra);
+            }
+            let mut byte = [0u8; 1];
+            // SAFETY: syscall boundary; `byte` is a live buffer.
+            let n = unsafe { libc::read(report[0], byte.as_mut_ptr().cast(), 1) };
+            // SAFETY: syscall boundary; fd owned by this test.
+            unsafe { libc::close(report[0]) };
+            let mut status = 0;
+            // SAFETY: syscall boundary; `status` is a valid
+            // out-parameter and `pid` our child.
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert_eq!(n, 1, "no report byte for proc_dir {proc_dir:?}");
+            assert_eq!(byte[0], b'K', "stdio/report broken for {proc_dir:?}");
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "inherited fd 9 leaked into exec'd command for {proc_dir:?}: \
+                 status {status}"
+            );
+        }
     }
 
     /// fleetr-runtime#11: a state dir on overlayfs must select copy mode
