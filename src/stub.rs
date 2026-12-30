@@ -8,7 +8,10 @@
 //! and `log_path`/`spec` return `None`. No panics, no `todo!()`.
 
 use crate::ipam;
-use crate::{unsupported_start_error, Info, Ipv4Net, Layout, RootfsMode, Spec, Stats};
+use crate::{
+    unsupported_start_error, validate_exec, ExecError, ExecOutput, Info, Ipv4Net, Layout,
+    RootfsMode, Spec, Stats,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -101,6 +104,19 @@ impl Runtime {
     /// allocated through it (fleetr-runtime#29).
     pub fn record_allocations(&self) -> Result<Vec<ipam::RecordAllocation>, ipam::IpamError> {
         Ok(Vec::new())
+    }
+
+    /// Always [`ExecError::NotRunning`] (after request validation):
+    /// nothing ever started, so there is no container to enter
+    /// (fleetr-runtime#61).
+    pub fn exec(
+        &self,
+        id: &str,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<ExecOutput, ExecError> {
+        validate_exec(argv, timeout)?;
+        Err(ExecError::NotRunning(id.to_string()))
     }
 
     /// Always empty.
