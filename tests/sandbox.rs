@@ -7,7 +7,10 @@
 //! skip with a message otherwise. The workload is a static binary compiled
 //! here with `rustc -C target-feature=+crt-static`, placed alone in a rootfs.
 
-use fleetr_runtime::{host_veth_name, Ipv4Net, Limits, Network, RootfsMode, Runtime, Spec, State};
+use fleetr_runtime::{
+    host_veth_name, ExecError, Ipv4Net, Limits, Network, RootfsMode, Runtime, Spec, State,
+    EXEC_MAX_OUTPUT_BYTES,
+};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -61,6 +64,11 @@ fn main() {
     match arg.as_str() {
         "sleep" => loop { std::thread::sleep(std::time::Duration::from_secs(60)) },
         "exit3" => std::process::exit(3),
+        "spew" => {
+            use std::io::Write;
+            print!("{}", "x".repeat(200_000));
+            std::io::stdout().flush().unwrap();
+        }
         "alloc" => {
             let mut v: Vec<Vec<u8>> = Vec::new();
             loop { v.push(vec![1u8; 1 << 20]) }
@@ -894,4 +902,138 @@ fn pod_netns_veth_bridge_end_to_end() {
         );
     }
     assert!(iface_exists("fleetr0"));
+}
+
+/// fleetr-runtime#61: exec runs inside the running container's
+/// namespaces/root with its env, reports exit status and bounded
+/// output, distinguishes not-found/timeout/not-running, and kills a
+/// timed-out command instead of leaving it in the container.
+#[test]
+fn exec_runs_inside_running_container() {
+    let Some(root) = rootfs() else { return };
+    let (mut rt, _) = runtime("exec");
+    let id = id("exec");
+
+    // Unknown container and bad requests are typed errors, and
+    // nothing runs for them.
+    assert!(matches!(
+        rt.exec(&id, &["/w".into()], Duration::from_secs(1)),
+        Err(ExecError::NotRunning(_))
+    ));
+    assert!(matches!(
+        rt.exec(&id, &[], Duration::from_secs(1)),
+        Err(ExecError::InvalidInput(_))
+    ));
+
+    let mut container_spec = spec(root, "sleep");
+    container_spec
+        .env
+        .insert("PATH".to_string(), "/".to_string());
+    rt.start(&id, &container_spec).unwrap();
+
+    // Exit status, stdout/stderr, container hostname (UTS ns), env,
+    // and a PID inside the container's PID namespace (not pid 1,
+    // which is the workload itself).
+    let out = match rt.exec(&id, &["/w".into(), "exit3".into()], Duration::from_secs(5)) {
+        Ok(out) => out,
+        Err(ExecError::NamespaceEntry(msg)) => {
+            // Environment cannot enter namespaces (the dev VM's
+            // seccomp profile refuses setns outright): the typed
+            // degradation is the assertion (fleetr-runtime#61),
+            // unless the exec e2e workflow demands real entry.
+            assert!(
+                std::env::var_os("FLEETR_REQUIRE_EXEC").is_none(),
+                "FLEETR_REQUIRE_EXEC set but namespace entry refused: {msg}"
+            );
+            eprintln!("skipping exec assertions: namespace entry refused: {msg}");
+            rt.stop(&id, Duration::ZERO).unwrap();
+            return;
+        }
+        Err(e) => panic!("exec /w exit3: {e}"),
+    };
+    assert_eq!(out.exit_code, 3);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&format!("host={id}")), "{stdout}");
+    assert!(stdout.contains("env=hi"), "{stdout}");
+    assert!(stdout.contains("cwd=/"), "{stdout}");
+    let exec_pid: u32 = stdout
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("pid="))
+        .and_then(|p| p.parse().ok())
+        .expect("workload prints its pid");
+    assert!(
+        exec_pid > 1,
+        "exec pid {exec_pid} must not be container pid 1"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("to-stderr"),
+        "stderr captured separately"
+    );
+    assert!(!out.stdout_truncated && !out.stderr_truncated);
+
+    // Bare names resolve on the container's PATH (here `/`).
+    let out = rt
+        .exec(&id, &["w".into(), "exit3".into()], Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(out.exit_code, 3);
+
+    // Missing commands are CommandNotFound, by path and by PATH.
+    for argv in [vec!["/nope".to_string()], vec!["nope-cmd".to_string()]] {
+        assert!(
+            matches!(
+                rt.exec(&id, &argv, Duration::from_secs(5)),
+                Err(ExecError::CommandNotFound(_))
+            ),
+            "{argv:?} must be CommandNotFound"
+        );
+    }
+
+    // Output is bounded: excess is drained and flagged, and the
+    // command still completes instead of blocking on a full pipe.
+    let out = rt
+        .exec(&id, &["/w".into(), "spew".into()], Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.stdout.len(), EXEC_MAX_OUTPUT_BYTES);
+    assert!(out.stdout_truncated);
+
+    // Timeout kills the command: partial output is carried, the
+    // call returns promptly, and no sleeper is left behind (the
+    // next exec sees exactly pid 1 plus itself in /proc).
+    let started = Instant::now();
+    let err = rt
+        .exec(
+            &id,
+            &["/w".into(), "sleep".into()],
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "timeout must not hang"
+    );
+    match err {
+        ExecError::Timeout { stdout, .. } => {
+            assert!(
+                String::from_utf8_lossy(&stdout).contains("pid="),
+                "partial output carried on timeout"
+            );
+        }
+        other => panic!("expected Timeout, got {other:?}"),
+    }
+    let out = rt
+        .exec(&id, &["/w".into(), "exit3".into()], Duration::from_secs(5))
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("procs=2"),
+        "timed-out command left behind: {stdout}"
+    );
+
+    // A stopped container is NotRunning again.
+    rt.stop(&id, Duration::ZERO).unwrap();
+    assert!(matches!(
+        rt.exec(&id, &["/w".into()], Duration::from_secs(1)),
+        Err(ExecError::NotRunning(_))
+    ));
 }

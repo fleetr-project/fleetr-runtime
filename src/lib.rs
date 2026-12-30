@@ -56,6 +56,20 @@
 //! (fleetr-runtime#40): CRIU via dynamically loaded `libcriu`, with
 //! capability detection naming why it is unavailable on a host that
 //! cannot do it. Orchestration is fleetr-migrate's, not this crate's.
+//!
+//! `Runtime::exec` runs a short command inside a running container
+//! (fleetr-runtime#61, for Exec probes): it `setns`es into the
+//! container's mount/PID/net/UTS/IPC namespaces, chroots to the
+//! container root, and execs the argv with the container's environment
+//! and working directory, capturing bounded stdout/stderr under a
+//! timeout. On a host where the agent cannot enter another
+//! process's namespaces (no CAP_SYS_ADMIN in the container's user
+//! namespace, or a seccomp/LSM policy refusing `setns` — the dev
+//! VM's seccomp profile refuses it outright, observed 2026-12-30),
+//! exec degrades to [`ExecError::NamespaceEntry`] instead of running
+//! the command on the host. Real namespace entry is verified by the
+//! root exec e2e workflow (`.github/workflows/exec-e2e.yml`), where
+//! a skip is a failure.
 
 pub mod cache;
 pub mod cgroup;
@@ -303,6 +317,112 @@ pub struct Info {
     pub pod_ip: Option<Ipv4Addr>,
 }
 
+/// Most stdout (and, separately, stderr) bytes `Runtime::exec`
+/// captures; anything beyond is drained and discarded so a chatty
+/// command cannot block on a full pipe or exhaust the agent's memory,
+/// and the matching `*_truncated` flag on [`ExecOutput`] is set.
+pub const EXEC_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// The result of a command that ran to completion inside a container
+/// (`Runtime::exec`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    /// Exit code, or 128 + signal number if killed by a signal (the
+    /// same convention as [`State::Exited`]).
+    pub exit_code: i32,
+    /// Captured stdout, at most [`EXEC_MAX_OUTPUT_BYTES`] bytes.
+    pub stdout: Vec<u8>,
+    /// Captured stderr, at most [`EXEC_MAX_OUTPUT_BYTES`] bytes.
+    pub stderr: Vec<u8>,
+    /// True when stdout produced more than the capture bound.
+    pub stdout_truncated: bool,
+    /// True when stderr produced more than the capture bound.
+    pub stderr_truncated: bool,
+}
+
+/// Why `Runtime::exec` did not produce an [`ExecOutput`]. The variants
+/// are distinguishable so a probe runner can tell "container gone"
+/// from "command missing" from "timed out" without parsing messages.
+#[derive(Debug)]
+pub enum ExecError {
+    /// No container with that id is running (unknown, exited, or its
+    /// recorded pid is gone/recycled). Nothing was executed.
+    NotRunning(String),
+    /// Entering the container's namespaces was refused (typically
+    /// EPERM: the agent lacks privilege over the container's user
+    /// namespace). The command did not run anywhere; there is no
+    /// host-side fallback.
+    NamespaceEntry(String),
+    /// The command does not exist inside the container: `argv[0]`
+    /// (after the PATH search for a bare name) was not found there.
+    CommandNotFound(String),
+    /// The command exceeded its timeout and was killed (its whole
+    /// process group, so children it spawned die with it unless they
+    /// escaped into their own session). Carries the output captured
+    /// up to the kill.
+    Timeout {
+        timeout: std::time::Duration,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        stdout_truncated: bool,
+        stderr_truncated: bool,
+    },
+    /// Bad exec request: empty argv, a NUL byte in argv, or a zero
+    /// timeout.
+    InvalidInput(String),
+    /// Any other I/O failure (fork, pipes, chroot, execve permission,
+    /// cgroup join, ...), with the failing step named.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for ExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExecError::NotRunning(id) => write!(f, "container {id:?} is not running"),
+            ExecError::NamespaceEntry(msg) => {
+                write!(f, "cannot enter container namespaces: {msg}")
+            }
+            ExecError::CommandNotFound(cmd) => {
+                write!(f, "command {cmd:?} not found in container")
+            }
+            ExecError::Timeout { timeout, .. } => {
+                write!(f, "exec timed out after {timeout:?}; command killed")
+            }
+            ExecError::InvalidInput(msg) => write!(f, "bad exec request: {msg}"),
+            ExecError::Io(e) => write!(f, "exec failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ExecError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ExecError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Validate an exec request the same way on every platform, before
+/// any container lookup: argv must be non-empty without NUL bytes,
+/// and the timeout must be non-zero (an unbounded exec could hang a
+/// probe runner forever, so there is no "no timeout" form).
+pub(crate) fn validate_exec(
+    argv: &[String],
+    timeout: std::time::Duration,
+) -> Result<(), ExecError> {
+    if argv.is_empty() || argv[0].is_empty() {
+        return Err(ExecError::InvalidInput("empty argv".into()));
+    }
+    if argv.iter().any(|a| a.contains('\0')) {
+        return Err(ExecError::InvalidInput("NUL byte in argv".into()));
+    }
+    if timeout.is_zero() {
+        return Err(ExecError::InvalidInput("zero timeout".into()));
+    }
+    Ok(())
+}
+
 /// How the writable root is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootfsMode {
@@ -424,6 +544,43 @@ mod tests {
         assert_ne!(a, peer);
         // Long Pod names hash down to the same fixed length.
         assert_eq!(host_veth_name(&"x".repeat(253)).len(), 15);
+    }
+
+    #[test]
+    fn validate_exec_rejects_empty_argv_nul_and_zero_timeout() {
+        use std::time::Duration;
+        let ok = vec!["/bin/true".to_string()];
+        assert!(validate_exec(&ok, Duration::from_secs(1)).is_ok());
+        for (argv, timeout) in [
+            (vec![], Duration::from_secs(1)),
+            (vec![String::new()], Duration::from_secs(1)),
+            (vec!["/bin/true\0".to_string()], Duration::from_secs(1)),
+            (
+                vec!["/bin/true".to_string(), "a\0b".to_string()],
+                Duration::from_secs(1),
+            ),
+            (ok.clone(), Duration::ZERO),
+        ] {
+            assert!(
+                matches!(
+                    validate_exec(&argv, timeout),
+                    Err(ExecError::InvalidInput(_))
+                ),
+                "{argv:?} {timeout:?} must be rejected"
+            );
+        }
+        // The variants stay distinguishable in their messages.
+        assert!(ExecError::NotRunning("web".into())
+            .to_string()
+            .contains("not running"));
+        assert!(ExecError::CommandNotFound("cat".into())
+            .to_string()
+            .contains("not found in container"));
+        assert!(
+            ExecError::NamespaceEntry("setns: Operation not permitted".into())
+                .to_string()
+                .contains("cannot enter container namespaces")
+        );
     }
 
     #[test]

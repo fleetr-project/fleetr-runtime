@@ -8,8 +8,9 @@ use crate::ipam;
 use crate::netlink;
 use crate::nft;
 use crate::{
-    host_veth_name, peer_veth_name, resolv_conf, valid_id, Info, Ipv4Net, Layout, Limits, Network,
-    RootfsMode, Spec, State, BRIDGE_NAME, NODE_ROUTE_PROTOCOL,
+    host_veth_name, peer_veth_name, resolv_conf, valid_id, validate_exec, ExecError, ExecOutput,
+    Info, Ipv4Net, Layout, Limits, Network, RootfsMode, Spec, State, BRIDGE_NAME,
+    EXEC_MAX_OUTPUT_BYTES, NODE_ROUTE_PROTOCOL,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1648,6 +1649,154 @@ impl Runtime {
         Ok(())
     }
 
+    /// Run `argv` inside running container `id` and capture its
+    /// output (fleetr-runtime#61, for Exec probes): enter the
+    /// container's mount/PID/net/UTS/IPC namespaces with `setns`,
+    /// chroot to the container root, and exec with the container's
+    /// environment and working directory, in the container's cgroup.
+    /// `argv[0]` containing `/` is a path inside the container; a
+    /// bare name is searched on the container's `PATH` (the spec
+    /// env's, or a default when unset). Stdout/stderr are captured up
+    /// to [`EXEC_MAX_OUTPUT_BYTES`] each (excess drained, flagged
+    /// truncated); stdin is `/dev/null`. On `timeout` the command's
+    /// process group is SIGKILLed and [`ExecError::Timeout`] carries
+    /// the partial output. Namespace entry refused is
+    /// [`ExecError::NamespaceEntry`] — the command never falls back
+    /// to running on the host.
+    pub fn exec(
+        &self,
+        id: &str,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<ExecOutput, ExecError> {
+        validate_exec(argv, timeout)?;
+        let c = self
+            .containers
+            .get(id)
+            .filter(|c| container_state(c) == State::Running && identity_alive(c.pid, c.start_time))
+            .ok_or_else(|| ExecError::NotRunning(id.to_string()))?;
+        let pid = c.pid;
+        let io_err = |e: io::Error| ExecError::Io(e);
+        let (sync_r, sync_w) = pipe().map_err(io_err)?;
+        let (stdout_r, stdout_w) = pipe().map_err(io_err)?;
+        let (stderr_r, stderr_w) = pipe().map_err(io_err)?;
+        let (report_r, report_w) = pipe().map_err(io_err)?;
+        let null = std::fs::File::open("/dev/null").map_err(io_err)?;
+        // Namespace entry order: net/UTS/IPC, then mount, then PID
+        // last (setns into a PID namespace only affects children, so
+        // the exec child forks once more after entering it). A
+        // namespace the container shares with this process (the host
+        // netns of a hostNetwork container, say) is skipped: we are
+        // already in it, and setns into it can be refused when it is
+        // owned by an ancestor user namespace we have no privilege
+        // in, even though entering it is a no-op.
+        use std::os::unix::fs::MetadataExt;
+        let ns_inode = |path: String| std::fs::metadata(path).map(|m| m.ino()).ok();
+        let mut ns: Vec<(CString, i32)> = Vec::new();
+        let mut ns_names: Vec<&str> = Vec::new();
+        for (name, flag) in [
+            ("net", libc::CLONE_NEWNET),
+            ("uts", libc::CLONE_NEWUTS),
+            ("ipc", libc::CLONE_NEWIPC),
+            ("mnt", libc::CLONE_NEWNS),
+            ("pid", libc::CLONE_NEWPID),
+        ] {
+            let target = format!("/proc/{pid}/ns/{name}");
+            let target_inode = ns_inode(target.clone());
+            if target_inode.is_some() && target_inode == ns_inode(format!("/proc/self/ns/{name}")) {
+                continue;
+            }
+            ns.push((cstr(target).map_err(io_err)?, flag));
+            ns_names.push(name);
+        }
+        let path_env = c.spec.env.get("PATH").cloned().unwrap_or_else(|| {
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
+        });
+        let args = ExecChildArgs {
+            sync_r: sync_r.as_raw_fd(),
+            close_parent: [
+                sync_w.as_raw_fd(),
+                stdout_r.as_raw_fd(),
+                stderr_r.as_raw_fd(),
+                report_r.as_raw_fd(),
+            ],
+            report_w: report_w.as_raw_fd(),
+            stdout_w: stdout_w.as_raw_fd(),
+            stderr_w: stderr_w.as_raw_fd(),
+            null: null.as_raw_fd(),
+            ns,
+            root: cstr(format!("/proc/{pid}/root")).map_err(io_err)?,
+            working_dir: cstr(if c.spec.working_dir.as_os_str().is_empty() {
+                Path::new("/")
+            } else {
+                &c.spec.working_dir
+            })
+            .map_err(io_err)?,
+            exe: cstr(&argv[0]).map_err(io_err)?,
+            path_env: cstr(path_env).map_err(io_err)?,
+            argv: argv
+                .iter()
+                .map(cstr)
+                .collect::<io::Result<_>>()
+                .map_err(io_err)?,
+            envp: c
+                .spec
+                .env
+                .iter()
+                .map(|(k, v)| cstr(format!("{k}={v}")))
+                .collect::<io::Result<_>>()
+                .map_err(io_err)?,
+        };
+        let argv_ptrs = nul_terminated(&args.argv);
+        let envp_ptrs = nul_terminated(&args.envp);
+        let child = (args, argv_ptrs, envp_ptrs);
+        let guard = clone_lock();
+        // SAFETY: syscall boundary. The forked child only makes raw
+        // syscalls on `child`, prepared here and valid in its copied
+        // address space, then execs or `_exit`s; it never returns
+        // into Rust code that could touch parent state.
+        let child_pid = unsafe { libc::fork() };
+        if child_pid == 0 {
+            exec_child(&child);
+        }
+        let fork_err = io::Error::last_os_error();
+        drop(guard);
+        if child_pid < 0 {
+            return Err(ExecError::Io(fork_err));
+        }
+        drop((sync_r, stdout_w, stderr_w, report_w, null));
+        // Make the child a process-group leader from the parent side
+        // too (it also does so itself), before releasing it: a
+        // timeout kill targets the group, and this closes the race
+        // where a very short timeout fires before the child's own
+        // setpgid. The grandchild inherits the group at fork.
+        // SAFETY: syscall boundary; `child_pid` is our child, still
+        // blocked on the sync pipe.
+        unsafe { libc::setpgid(child_pid, child_pid) };
+        // Join the container's cgroup before releasing the child, so
+        // the command runs under the container's limits; the exec
+        // grandchild inherits the group. A failure fails the exec
+        // visibly rather than running outside the limits.
+        if let Err(e) = cgroup::apply(&c.cgroup, child_pid) {
+            kill_and_reap(child_pid);
+            return Err(ExecError::Io(io::Error::new(
+                e.kind(),
+                format!("exec: joining container cgroup: {e}"),
+            )));
+        }
+        // SAFETY: syscall boundary; writes one byte from a live buffer.
+        unsafe { libc::write(sync_w.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        drop(sync_w);
+        collect_exec(
+            child_pid,
+            id,
+            &argv[0],
+            &ns_names,
+            timeout,
+            (stdout_r, stderr_r, report_r),
+        )
+    }
+
     /// All containers, running or exited, sorted by id.
     pub fn list(&self) -> Vec<Info> {
         self.containers
@@ -1871,6 +2020,403 @@ fn nul_terminated(v: &[CString]) -> Vec<*const libc::c_char> {
         .map(|s| s.as_ptr())
         .chain([std::ptr::null()])
         .collect()
+}
+
+/// Exec child setup steps, reported back on failure (same 5-byte
+/// step+errno report as container start).
+const EXEC_STEPS: [&str; 8] = [
+    "wait for cgroup join",
+    "open namespace handles",
+    "setns into container namespaces",
+    "fork exec child",
+    "chroot to container root",
+    "chdir working dir",
+    "stdio",
+    "execve",
+];
+
+struct ExecChildArgs {
+    sync_r: i32,
+    /// Parent-side pipe ends the child inherited; closed first.
+    close_parent: [i32; 4],
+    /// Setup-failure report pipe; close-on-exec, so EOF with no bytes
+    /// means execve succeeded.
+    report_w: i32,
+    stdout_w: i32,
+    stderr_w: i32,
+    null: i32,
+    /// `(path, setns flag)` per namespace, in entry order.
+    ns: Vec<(CString, i32)>,
+    /// `/proc/<pid>/root`, opened before entering the mount
+    /// namespace and chrooted into after.
+    root: CString,
+    working_dir: CString,
+    exe: CString,
+    /// PATH for a bare `exe` name, searched inside the container.
+    path_env: CString,
+    argv: Vec<CString>,
+    envp: Vec<CString>,
+}
+
+type ExecChildData = (
+    ExecChildArgs,
+    Vec<*const libc::c_char>,
+    Vec<*const libc::c_char>,
+);
+
+/// Runs in the forked exec child. Only raw syscalls on prepared
+/// data: no allocation, no locks (the parent may be multi-threaded).
+/// Never returns.
+fn exec_child(data: &ExecChildData) -> ! {
+    let (a, argv, envp) = data;
+    let fail = |step: u8| -> ! {
+        // SAFETY: syscall boundary; errno location is thread-local
+        // and valid. Writes from a live stack buffer, then exits
+        // without Rust destructors or atexit handlers.
+        unsafe {
+            let errno = *libc::__errno_location();
+            let mut msg = [0u8; 5];
+            msg[0] = step;
+            msg[1..].copy_from_slice(&errno.to_ne_bytes());
+            libc::write(a.report_w, msg.as_ptr().cast(), msg.len());
+            libc::_exit(127)
+        }
+    };
+    // SAFETY: syscall boundary for all calls below. Every pointer
+    // comes from a CString or buffer owned by `a`, alive for the
+    // duration of the call.
+    unsafe {
+        for fd in a.close_parent {
+            libc::close(fd);
+        }
+        // Own process group (pgid = this pid, inherited by the exec
+        // grandchild) so a timeout can kill the whole command.
+        libc::setpgid(0, 0);
+        let mut b = [0u8; 1];
+        if libc::read(a.sync_r, b.as_mut_ptr().cast(), 1) != 1 {
+            fail(0);
+        }
+        libc::close(a.sync_r);
+        // Open every handle before entering any namespace: after
+        // setns into the mount namespace, /proc paths would resolve
+        // in the container's mount tree, not the host's.
+        let root_fd = libc::open(
+            a.root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
+        if root_fd < 0 {
+            fail(1);
+        }
+        let mut ns_fds = [-1i32; 5];
+        for (i, (path, _)) in a.ns.iter().enumerate() {
+            ns_fds[i] = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if ns_fds[i] < 0 {
+                fail(1);
+            }
+        }
+        for (i, (_, flag)) in a.ns.iter().enumerate() {
+            if libc::setns(ns_fds[i], *flag) != 0 {
+                // Step 16+i names the namespace that refused entry.
+                fail(16 + i as u8);
+            }
+        }
+        // setns into the PID namespace does not move this process,
+        // only its children: fork so the command actually runs in
+        // the container's PID namespace.
+        let grandchild = libc::fork();
+        if grandchild < 0 {
+            fail(3);
+        }
+        if grandchild > 0 {
+            // Intermediate: drop every pipe end so the parent sees
+            // EOF when the command exits/execs, then report its
+            // status as our own exit code.
+            for fd in [a.stdout_w, a.stderr_w, a.report_w, a.null, root_fd] {
+                libc::close(fd);
+            }
+            for fd in ns_fds {
+                libc::close(fd);
+            }
+            let mut status = 0;
+            loop {
+                if libc::waitpid(grandchild, &mut status, 0) == grandchild {
+                    break;
+                }
+                if *libc::__errno_location() != libc::EINTR {
+                    libc::_exit(127);
+                }
+            }
+            libc::_exit(if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                128 + libc::WTERMSIG(status)
+            });
+        }
+        // Grandchild: the command itself, in the container's
+        // namespaces. Stdio first, while the report pipe is still
+        // reachable on failure.
+        if libc::dup2(a.null, 0) < 0
+            || libc::dup2(a.stdout_w, 1) < 0
+            || libc::dup2(a.stderr_w, 2) < 0
+        {
+            fail(6);
+        }
+        // Entering the mount namespace alone leaves our root at the
+        // host root; chroot into the container's root (opened
+        // above) so paths resolve as the container sees them.
+        if libc::fchdir(root_fd) != 0 || libc::chroot(c".".as_ptr()) != 0 {
+            fail(4);
+        }
+        if libc::chdir(a.working_dir.as_ptr()) != 0 {
+            fail(5);
+        }
+        // The agent's ignored/blocked signals must not leak into the
+        // command (a probe ignoring SIGTERM would defeat timeouts
+        // that escalate, and SIGPIPE-ignoring changes CLI behavior).
+        for sig in [
+            libc::SIGPIPE,
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGQUIT,
+            libc::SIGHUP,
+            libc::SIGCHLD,
+        ] {
+            libc::signal(sig, libc::SIG_DFL);
+        }
+        let mut empty_mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut empty_mask);
+        libc::sigprocmask(libc::SIG_SETMASK, &empty_mask, std::ptr::null_mut());
+        // Keep only stdio and the report pipe (moved to fd 3,
+        // close-on-exec so a successful execve closes it): every
+        // other inherited fd (container logs, sockets, ...) must
+        // not leak into the command.
+        if a.report_w != 3 && libc::dup2(a.report_w, 3) < 0 {
+            fail(6);
+        }
+        libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC);
+        // shortcut: close_range needs kernel >= 5.9; on older kernels
+        // it fails and inherited fds leak into the command. Revisit
+        // with a /proc/self/fd sweep if such a host must be supported.
+        libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0);
+        // From here the report pipe is fd 3; `fail` still writes to
+        // a.report_w, which now names a closed (or reused) fd, so
+        // report execve failure on fd 3 directly.
+        let fail_exec = |errno: i32| -> ! {
+            let mut msg = [0u8; 5];
+            msg[0] = 7;
+            msg[1..].copy_from_slice(&errno.to_ne_bytes());
+            libc::write(3, msg.as_ptr().cast(), msg.len());
+            libc::_exit(127)
+        };
+        let exe = a.exe.as_bytes();
+        if exe.contains(&b'/') {
+            libc::execve(a.exe.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            fail_exec(*libc::__errno_location());
+        }
+        // Bare name: PATH search inside the container, allocation
+        // free. An empty PATH segment means the working directory.
+        let mut remembered = 0;
+        for dir in a.path_env.as_bytes().split(|b| *b == b':') {
+            let dir: &[u8] = if dir.is_empty() { b"." } else { dir };
+            let mut candidate = [0u8; 4096];
+            let len = dir.len() + 1 + exe.len();
+            if len >= candidate.len() {
+                continue;
+            }
+            candidate[..dir.len()].copy_from_slice(dir);
+            candidate[dir.len()] = b'/';
+            candidate[dir.len() + 1..len].copy_from_slice(exe);
+            libc::execve(candidate.as_ptr().cast(), argv.as_ptr(), envp.as_ptr());
+            let errno = *libc::__errno_location();
+            if errno != libc::ENOENT && errno != libc::ENOTDIR && remembered == 0 {
+                remembered = errno;
+            }
+        }
+        fail_exec(if remembered != 0 {
+            remembered
+        } else {
+            libc::ENOENT
+        });
+    }
+}
+
+/// One captured exec stream: bounded bytes, truncation flag, EOF.
+#[derive(Default)]
+struct Capture {
+    buf: Vec<u8>,
+    truncated: bool,
+    eof: bool,
+}
+
+impl Capture {
+    /// Drain whatever is available on nonblocking `fd`, keeping at
+    /// most `cap` bytes and discarding (but flagging) the rest so
+    /// the writer never blocks on a full pipe.
+    fn drain(&mut self, fd: i32, cap: usize) {
+        if self.eof {
+            return;
+        }
+        let mut chunk = [0u8; 8192];
+        loop {
+            // SAFETY: syscall boundary; `chunk` is a live buffer and
+            // `fd` a pipe read end owned by the caller.
+            let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n > 0 {
+                let bytes = &chunk[..n as usize];
+                let keep = cap.saturating_sub(self.buf.len()).min(bytes.len());
+                self.buf.extend_from_slice(&bytes[..keep]);
+                if keep < bytes.len() {
+                    self.truncated = true;
+                }
+            } else if n == 0 {
+                self.eof = true;
+                return;
+            } else {
+                // SAFETY: syscall boundary; errno is thread-local.
+                let errno = unsafe { *libc::__errno_location() };
+                if errno == libc::EINTR {
+                    continue;
+                }
+                if errno != libc::EAGAIN && errno != libc::EWOULDBLOCK {
+                    self.eof = true;
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Parent side of exec: drain stdout/stderr/report until the
+/// intermediate child exits or `timeout` passes (then SIGKILL its
+/// process group and reap it), and map the result.
+fn collect_exec(
+    child_pid: i32,
+    id: &str,
+    argv0: &str,
+    ns_names: &[&str],
+    timeout: Duration,
+    pipes: (OwnedFd, OwnedFd, OwnedFd),
+) -> Result<ExecOutput, ExecError> {
+    let (stdout_r, stderr_r, report_r) = pipes;
+    for fd in [&stdout_r, &stderr_r, &report_r] {
+        // SAFETY: syscall boundary; `fd` is a live pipe read end.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let (mut out, mut err, mut report) =
+        (Capture::default(), Capture::default(), Capture::default());
+    let drain_all = |out: &mut Capture, err: &mut Capture, report: &mut Capture| {
+        out.drain(stdout_r.as_raw_fd(), EXEC_MAX_OUTPUT_BYTES);
+        err.drain(stderr_r.as_raw_fd(), EXEC_MAX_OUTPUT_BYTES);
+        report.drain(report_r.as_raw_fd(), 64);
+    };
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        drain_all(&mut out, &mut err, &mut report);
+        let mut status = 0;
+        // SAFETY: syscall boundary; `child_pid` is our child and
+        // `status` a valid out-parameter.
+        let waited = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
+        if waited == child_pid {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            // Kill the whole process group (the intermediate made
+            // itself group leader; the command inherited it), then
+            // reap. A command that escaped into its own session can
+            // survive this; it is no longer reachable by pid either.
+            // SAFETY: syscall boundary; negative pid targets the
+            // group whose id is our child's pid.
+            unsafe {
+                libc::kill(-child_pid, libc::SIGKILL);
+                libc::kill(child_pid, libc::SIGKILL);
+            }
+            let mut status = 0;
+            loop {
+                // SAFETY: as above; blocking reap of our child.
+                if unsafe { libc::waitpid(child_pid, &mut status, 0) } == child_pid {
+                    break;
+                }
+                // SAFETY: syscall boundary; errno is thread-local.
+                if unsafe { *libc::__errno_location() } != libc::EINTR {
+                    break;
+                }
+            }
+            drain_all(&mut out, &mut err, &mut report);
+            return Err(ExecError::Timeout {
+                timeout,
+                stdout: out.buf,
+                stderr: err.buf,
+                stdout_truncated: out.truncated,
+                stderr_truncated: err.truncated,
+            });
+        }
+        // Wait briefly for output or exit instead of spinning.
+        let mut fds: Vec<libc::pollfd> = [
+            (&out, stdout_r.as_raw_fd()),
+            (&err, stderr_r.as_raw_fd()),
+            (&report, report_r.as_raw_fd()),
+        ]
+        .into_iter()
+        .filter(|(cap, _)| !cap.eof)
+        .map(|(_, fd)| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+        if fds.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        } else {
+            let wait_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 50) as i32;
+            // SAFETY: syscall boundary; `fds` is a live pollfd array.
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
+        }
+    };
+    drain_all(&mut out, &mut err, &mut report);
+    if report.buf.len() >= 5 {
+        let step = report.buf[0] as usize;
+        let errno = i32::from_ne_bytes(report.buf[1..5].try_into().expect("4 bytes"));
+        let e = io::Error::from_raw_os_error(errno);
+        return Err(match (step, errno) {
+            // The container died between the liveness check and
+            // opening its namespace handles.
+            (1, libc::ENOENT) | (1, libc::ESRCH) => ExecError::NotRunning(id.to_string()),
+            (16.., _) => ExecError::NamespaceEntry(format!(
+                "setns into container {id:?} {} namespace: {e}",
+                ns_names.get(step - 16).copied().unwrap_or("?")
+            )),
+            (7, libc::ENOENT) | (7, libc::ENOTDIR) => ExecError::CommandNotFound(argv0.to_string()),
+            _ => ExecError::Io(io::Error::new(
+                e.kind(),
+                format!(
+                    "exec setup: {}: {e}",
+                    EXEC_STEPS.get(step).copied().unwrap_or("?")
+                ),
+            )),
+        });
+    }
+    if !report.buf.is_empty() {
+        return Err(ExecError::Io(io::Error::other(
+            "exec setup failed without a complete report",
+        )));
+    }
+    Ok(ExecOutput {
+        exit_code: if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            128 + libc::WTERMSIG(status)
+        },
+        stdout: out.buf,
+        stderr: err.buf,
+        stdout_truncated: out.truncated,
+        stderr_truncated: err.truncated,
+    })
 }
 
 /// Resolve `/etc` inside the image rootfs at `image_root` to a relative
