@@ -26,12 +26,20 @@ use std::time::{Duration, Instant};
 const CGROUP_PARENT: &str = "fleetr";
 const STACK_SIZE: usize = 1 << 20;
 
-/// Held while copy mode has a rootfs file open for writing and across `clone`,
-/// so no child inherits a writable fd of an executable a sibling is about to
-/// execve (which fails with ETXTBSY). fleetr-runtime#5.
-// shortcut: only clones made by this crate take the lock; a fork elsewhere in
-// the process (e.g. std::process::Command) can still race a copy. Switch to
-// copying via O_CLOEXEC + a sealed memfd or overlay-only if that shows up.
+/// Held while copy mode copies a rootfs and across `clone`, so no child
+/// this crate forks inherits the writable fd of a staged copy (see
+/// [`copy_file_staged`]) that a sibling is about to execve, which would
+/// fail with ETXTBSY. fleetr-runtime#5, fleetr-runtime#65.
+// shortcut: staging + rename means the destination path is never open for
+// writing, so a fork elsewhere in the process (e.g. std::process::Command)
+// can no longer race a copy in the common case. One window remains: a
+// process forked while a staged temp file is open for writing, which has
+// not exec'd yet (so O_CLOEXEC has not closed its inherited fd), still
+// holds that inode open for writing after the rename; exec'ing the
+// destination in that fork-to-exec gap can still fail with ETXTBSY. A
+// fork that never execs would hold it indefinitely. Closing that needs
+// the writable fd to never be inherited at all, which POSIX cannot
+// guarantee for forks outside this crate.
 static CLONE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn clone_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -2659,10 +2667,59 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         } else if ty.is_symlink() {
             std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
         } else {
-            std::fs::copy(&src, &dst)?;
+            copy_file_staged(&src, &dst)?;
         }
     }
     Ok(())
+}
+
+/// Copy one regular file so the destination path is never open for
+/// writing: write to a temporary name in the same directory, close it,
+/// then atomically rename it over the destination (fleetr-runtime#65).
+///
+/// Writing the destination directly (as `std::fs::copy` does) leaves it
+/// open for writing for the whole copy, and `execve` of a file open for
+/// writing anywhere fails with ETXTBSY. `O_CLOEXEC` on the destination
+/// fd does not help: the fd is open in this process itself while
+/// copying, and ETXTBSY depends on the file being open for writing
+/// anywhere, not on fd inheritance (verified by probe, see the PR).
+/// With staging, the only writable fd names the temp file; it is closed
+/// before the rename, so by the time the destination exists nothing in
+/// this process holds it open for writing. The temp fd is `O_CLOEXEC`
+/// (std sets it on every `File`), so an unrelated child forked during
+/// the copy drops its inherited copy at its own exec. The remaining
+/// fork-to-exec window is documented on [`CLONE_LOCK`].
+fn copy_file_staged(src: &Path, dst: &Path) -> io::Result<()> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = dst.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = loop {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = dir.join(format!(".fleetr-copy-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let (tmp_path, mut tmp_file) = tmp;
+    let staged = (|| -> io::Result<()> {
+        let mut from = std::fs::File::open(src)?;
+        io::copy(&mut from, &mut tmp_file)?;
+        tmp_file.set_permissions(std::fs::metadata(src)?.permissions())?;
+        Ok(())
+    })();
+    // Close the writable fd before the rename: the destination must not
+    // exist while anything here still holds its inode open for writing.
+    drop(tmp_file);
+    let result = staged.and_then(|()| std::fs::rename(&tmp_path, dst));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 /// Child setup steps, reported back on failure.
@@ -3057,6 +3114,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// fleetr-runtime#65: while a copy is in progress, exec'ing the
+    /// destination from an unrelated child (`std::process::Command`,
+    /// the fork outside this crate) must never fail with ETXTBSY --
+    /// the destination either does not exist yet or is complete.
+    /// The old `std::fs::copy` code created the destination up front
+    /// and held it open for writing (and not yet executable) for the
+    /// whole copy, so exec attempts during the copy failed. The file
+    /// is large so the old code's copy window is wide enough to poll.
+    #[test]
+    fn copy_staging_never_exposes_destination_during_copy() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        // Under the package dir, not temp_dir: the file is large and
+        // temp_dir may be a small tmpfs.
+        let base = std::env::current_dir()
+            .unwrap()
+            .join(format!(".fleetr-copy-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let src = src_dir.join("prog");
+        {
+            let mut f = std::fs::File::create(&src).unwrap();
+            f.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
+            let chunk = [0u8; 1 << 20];
+            for _ in 0..256 {
+                f.write_all(&chunk).unwrap();
+            }
+        }
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dst = dst_dir.join("prog");
+        let copier = {
+            let (src_dir, dst_dir) = (src_dir.clone(), dst_dir.clone());
+            std::thread::spawn(move || copy_tree(&src_dir, &dst_dir))
+        };
+        // On the staged code the destination appears only at the final
+        // rename, so this loop may observe it zero times; on the old
+        // code it existed for the whole copy and every exec failed.
+        while !copier.is_finished() {
+            if dst.exists() {
+                match std::process::Command::new(&dst).status() {
+                    Ok(status) => assert!(status.success(), "exec during copy: {status}"),
+                    Err(e) => panic!(
+                        "exec of destination during copy failed: {e} \
+                         (raw_os_error={:?}); destination must not be \
+                         exposed before it is complete",
+                        e.raw_os_error()
+                    ),
+                }
+            }
+        }
+        copier.join().unwrap().unwrap();
+        // The destination is complete and executable, with no staged
+        // temp file left behind.
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().len(),
+            std::fs::metadata(&src).unwrap().len()
+        );
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(std::process::Command::new(&dst).status().unwrap().success());
+        let leftovers: Vec<_> = std::fs::read_dir(&dst_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, [std::ffi::OsString::from("prog")]);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
