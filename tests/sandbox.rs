@@ -62,6 +62,16 @@ fn main() {
         return;
     }
     match arg.as_str() {
+        "lines" | "lines-sleep" => {
+            use std::io::Write;
+            for i in 0..5000 {
+                println!("line-{i:06}");
+            }
+            std::io::stdout().flush().unwrap();
+            if arg == "lines-sleep" {
+                loop { std::thread::sleep(std::time::Duration::from_secs(60)) }
+            }
+        }
         "sleep" => loop { std::thread::sleep(std::time::Duration::from_secs(60)) },
         "exit3" => std::process::exit(3),
         "spew" => {
@@ -186,6 +196,52 @@ fn runs_isolated_on_overlay_and_logs_to_file() {
 #[test]
 fn runs_on_copy_fallback() {
     run_to_completion(Some(RootfsMode::Copy), "copy");
+}
+
+/// fleetr-runtime#67: container output goes through the FIFO reader
+/// into the bounded log file and drains exactly once, including the
+/// final output of an exited container (the reader is joined before
+/// the drain returns it); stopping joins the reader, and the same id
+/// restarts cleanly with no leaked thread or fd wedging the FIFO.
+#[test]
+fn log_capture_drains_exactly_once_and_restarts_same_id() {
+    let Some(root) = rootfs() else { return };
+    let (mut rt, state) = runtime("log-capture");
+    let id = id("log-capture");
+    rt.start(&id, &spec(root, "lines")).unwrap();
+    assert_eq!(wait_exit(&rt, &id), 0);
+    let out = String::from_utf8(rt.take_log_output(&id).unwrap()).unwrap();
+    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("line-")).collect();
+    assert_eq!(lines.len(), 5000, "every line drained exactly once");
+    for (i, l) in lines.iter().enumerate() {
+        assert_eq!(*l, format!("line-{i:06}"), "lines in order, none lost");
+    }
+    assert!(
+        rt.take_log_output(&id).unwrap().is_empty(),
+        "no duplicate drain"
+    );
+    assert_eq!(
+        std::fs::metadata(rt.log_path(&id).unwrap()).unwrap().len(),
+        0,
+        "drain truncates the bounded log file"
+    );
+    rt.stop(&id, Duration::ZERO).unwrap();
+    assert!(!state.join(&id).exists());
+
+    // Restart the same id: a leaked reader thread or FIFO fd from
+    // the first run would wedge or steal this run's output.
+    rt.start(&id, &spec(root, "lines-sleep")).unwrap();
+    let log = wait_log(&rt, &id, "line-004999");
+    assert!(log.contains("line-000000"), "log: {log}");
+    let out = String::from_utf8(rt.take_log_output(&id).unwrap()).unwrap();
+    assert_eq!(
+        out.lines().filter(|l| l.starts_with("line-")).count(),
+        5000,
+        "second run drains its own output exactly once"
+    );
+    rt.stop(&id, Duration::from_secs(2)).unwrap();
+    assert!(rt.list().is_empty());
+    assert!(!state.join(&id).exists());
 }
 
 #[test]
