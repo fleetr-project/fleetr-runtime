@@ -5,12 +5,13 @@
 
 use crate::cgroup;
 use crate::ipam;
+use crate::log_capture::{open_fifo_read_end, LogCapture};
 use crate::netlink;
 use crate::nft;
 use crate::{
     host_veth_name, peer_veth_name, resolv_conf, valid_id, validate_exec, ExecError, ExecOutput,
     Info, Ipv4Net, Layout, Limits, Network, RootfsMode, Spec, State, BRIDGE_NAME,
-    EXEC_MAX_OUTPUT_BYTES, NODE_ROUTE_PROTOCOL,
+    EXEC_MAX_OUTPUT_BYTES, LOG_FILE_MAX_BYTES, NODE_ROUTE_PROTOCOL,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +66,13 @@ struct Container {
     pod_ip: Option<Ipv4Addr>,
     cgroup: cgroup::Plan,
     dir: PathBuf,
+    /// Log capture for this container (fleetr-runtime#67): the
+    /// reader thread draining its stdout/stderr FIFO into
+    /// `<dir>/log`. `None` only for a container adopted from a
+    /// record written before FIFO capture existed, whose stdout is
+    /// still the log file itself; its output is drained by the
+    /// legacy read-and-truncate path until it restarts.
+    log: Option<std::sync::Arc<LogCapture>>,
     /// Set once the process has been reaped (or, for adopted containers,
     /// proven gone). The pid may be recycled after that, so it must never
     /// be signalled or waited on again.
@@ -73,6 +81,13 @@ struct Container {
 
 /// Persisted per-container record file inside `<state_dir>/<id>/`.
 const RECORD_FILE: &str = "record.json";
+
+/// FIFO inside `<state_dir>/<id>/` carrying the container's
+/// stdout/stderr to the reader thread (fleetr-runtime#67). Its
+/// presence in an adopted container's directory is how adoption
+/// knows the container writes to a FIFO rather than directly to
+/// the log file (pre-capture records).
+const LOG_FIFO_FILE: &str = "log.fifo";
 
 /// What [`Runtime::new`] needs to re-adopt a container after a restart.
 #[derive(Clone)]
@@ -401,6 +416,39 @@ fn adopt(state_dir: &Path, layout: &Layout) -> BTreeMap<String, Container> {
             }
         };
         let alive = identity_alive(record.pid, record.start_time);
+        // Resume log capture (fleetr-runtime#67): a container
+        // started with FIFO capture holds the FIFO open as its
+        // stdout/stderr across the agent's death (output buffers in
+        // the pipe meanwhile), so a fresh reader picks up exactly
+        // where the previous agent's stopped, buffered bytes
+        // included. A record without a FIFO predates capture: its
+        // stdout is the log file itself and there is nothing to
+        // resume. A FIFO that cannot be opened is logged and the
+        // container adopted without capture rather than not at all;
+        // its output then buffers in the pipe until it stops.
+        let fifo = dir.join(LOG_FIFO_FILE);
+        let log = if fifo.exists() {
+            match open_fifo_read_end(&fifo).and_then(|read_end| {
+                LogCapture::spawn(
+                    &id,
+                    read_end,
+                    &dir.join("log"),
+                    LOG_FILE_MAX_BYTES,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                )
+            }) {
+                Ok(capture) => Some(capture),
+                Err(e) => {
+                    eprintln!(
+                        "fleetr-runtime: resuming log capture for {id:?} failed: {e}; \
+                         adopting without it"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         containers.insert(
             id.clone(),
             Container {
@@ -411,6 +459,7 @@ fn adopt(state_dir: &Path, layout: &Layout) -> BTreeMap<String, Container> {
                 pod_ip: record.pod_ip,
                 spec: record.spec,
                 dir,
+                log,
                 reaped: if alive { None } else { Some(State::Exited(-1)) },
             },
         );
@@ -1449,20 +1498,26 @@ impl Runtime {
                 return Err(e);
             }
         }
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("log"))?;
         let null = std::fs::File::open("/dev/null")?;
         let (sync_r, sync_w) = pipe()?;
         let (err_r, err_w) = pipe()?;
         let merged = merged.canonicalize()?;
+        // Log capture (fleetr-runtime#67): the child opens this FIFO
+        // O_RDWR as its stdout/stderr; the reader thread spawned
+        // below drains it into `<dir>/log`. The path handed to the
+        // child is absolute because the child opens it before
+        // pivot_root, from whatever cwd the agent has.
+        let log_fifo = dir.join(LOG_FIFO_FILE).canonicalize().or_else(|_| {
+            // The FIFO does not exist yet, so canonicalize the dir
+            // and join the name onto it.
+            dir.canonicalize().map(|d| d.join(LOG_FIFO_FILE))
+        })?;
 
         let args = ChildArgs {
             sync_r: sync_r.as_raw_fd(),
             close: [sync_w.as_raw_fd(), err_r.as_raw_fd()],
             err_w: err_w.as_raw_fd(),
-            log: log.as_raw_fd(),
+            log_fifo: cstr(log_fifo.as_os_str())?,
             null: null.as_raw_fd(),
             hostname: id.as_bytes().to_vec(),
             overlay_opts: overlay_opts.map(cstr).transpose()?,
@@ -1487,6 +1542,20 @@ impl Runtime {
         };
         let argv = nul_terminated(&args.argv);
         let envp = nul_terminated(&args.envp);
+        // Spawn the log reader before clone so it is draining from
+        // the child's first write; it waits for the writer to open
+        // (see LogCapture::writer_opened). Every failure path below
+        // finishes it before removing the container dir, so no
+        // thread or fd leaks across restarts of the same id.
+        let log_capture = open_fifo_read_end(&log_fifo).and_then(|read_end| {
+            LogCapture::spawn(
+                id,
+                read_end,
+                &dir.join("log"),
+                LOG_FILE_MAX_BYTES,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+        })?;
         let mut child = (args, argv, envp);
         let mut stack = vec![0u8; STACK_SIZE];
         let mut flags = libc::CLONE_NEWPID
@@ -1513,6 +1582,7 @@ impl Runtime {
         let clone_err = io::Error::last_os_error();
         drop(guard);
         if pid < 0 {
+            log_capture.finish();
             return Err(clone_err);
         }
         drop((sync_r, err_w));
@@ -1531,6 +1601,7 @@ impl Runtime {
         {
             if let Err(e) = setup_pod_network(pid, &pod, ip, gateway, prefix_len, mtu) {
                 kill_and_reap(pid);
+                log_capture.finish();
                 let dir = self.state_dir.join(id);
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(e);
@@ -1549,6 +1620,7 @@ impl Runtime {
             spec: spec.clone(),
             cgroup: cg,
             dir,
+            log: Some(log_capture),
             reaped: None,
         };
         let recorded = start_time
@@ -1569,6 +1641,9 @@ impl Runtime {
             if matches!(spec.network, Network::New { .. }) {
                 let _ = delete_pod_veth(&pod);
             }
+            if let Some(capture) = &c.log {
+                capture.finish();
+            }
             let _ = cleanup(&c);
             return Err(e);
         }
@@ -1579,6 +1654,9 @@ impl Runtime {
             kill_and_reap(pid);
             if matches!(spec.network, Network::New { .. }) {
                 let _ = delete_pod_veth(&pod);
+            }
+            if let Some(capture) = &c.log {
+                capture.finish();
             }
             let _ = cleanup(&c);
             return Err(e);
@@ -1604,8 +1682,16 @@ impl Runtime {
             if matches!(spec.network, Network::New { .. }) {
                 let _ = delete_pod_veth(&pod);
             }
+            if let Some(capture) = &c.log {
+                capture.finish();
+            }
             let _ = cleanup(&c);
             return Err(e);
+        }
+        // Exec succeeded, so the child has opened the FIFO: from
+        // here an EOF on it means the writer is gone, not pending.
+        if let Some(capture) = &c.log {
+            capture.writer_opened();
         }
         self.containers.insert(id.to_string(), c);
         Ok(())
@@ -1644,6 +1730,15 @@ impl Runtime {
                 std::thread::sleep(Duration::from_millis(10));
             }
             c.reaped = Some(kill_and_reap(c.pid));
+        }
+        // The container is dead: join the log reader, flushing any
+        // output still buffered in the FIFO into the log file
+        // before cleanup removes the directory (fleetr-runtime#67).
+        // A caller that wants that final output drains it with
+        // take_log_output before stop; after stop the directory is
+        // gone. Idempotent, so a cleanup retry does not re-join.
+        if let Some(capture) = &c.log {
+            capture.finish();
         }
         // Explicit even though destroying the netns removes the pair:
         // adopted containers are not our children and their netns death
@@ -1881,9 +1976,61 @@ impl Runtime {
             .then(|| self.layout.stats(CGROUP_PARENT, id))
     }
 
-    /// The file holding the container's stdout and stderr.
+    /// The file holding the container's stdout and stderr. For an
+    /// exited container the log reader is joined first, so the file
+    /// already holds its final output when this returns
+    /// (fleetr-runtime#67).
     pub fn log_path(&self, id: &str) -> Option<PathBuf> {
-        self.containers.get(id).map(|c| c.dir.join("log"))
+        let c = self.containers.get(id)?;
+        if container_state(c) != State::Running {
+            if let Some(capture) = &c.log {
+                capture.finish();
+            }
+        }
+        Some(c.dir.join("log"))
+    }
+
+    /// Drain container `id`'s stdout/stderr written since the last
+    /// drain, exactly once and in order (fleetr-runtime#67). The
+    /// reader thread appends to the bounded log file under the same
+    /// lock this drain takes, so output written continuously during
+    /// drains is never lost or duplicated; undrained output beyond
+    /// [`LOG_FILE_MAX_BYTES`] drops its oldest bytes instead of
+    /// growing the file. For an exited container the reader is
+    /// joined first, so the final output is included. Fails with
+    /// [`io::ErrorKind::NotFound`] for an unknown id.
+    ///
+    /// A container adopted from a pre-capture record (no FIFO; its
+    /// stdout is the log file itself) is drained by reading and
+    /// truncating the file, which keeps the old copytruncate race
+    /// for that container until it restarts under capture.
+    pub fn take_log_output(&self, id: &str) -> io::Result<Vec<u8>> {
+        let c = self
+            .containers
+            .get(id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, id.to_string()))?;
+        match &c.log {
+            Some(capture) => {
+                if container_state(c) != State::Running {
+                    capture.finish();
+                }
+                capture.drain()
+            }
+            None => {
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(c.dir.join("log"))?;
+                let mut out = Vec::new();
+                f.read_to_end(&mut out)?;
+                // Truncate only after a successful read, and report
+                // a truncation failure instead of the bytes: the
+                // caller retries the drain and gets them again,
+                // rather than getting them twice.
+                f.set_len(0)?;
+                Ok(out)
+            }
+        }
     }
 
     /// The spec container `id` was started with, including for containers
@@ -1924,6 +2071,9 @@ impl Drop for Runtime {
                 }
             } else if c.reaped.is_none() {
                 kill_and_reap(c.pid);
+            }
+            if let Some(capture) = &c.log {
+                capture.finish();
             }
             let _ = cleanup(&c);
         }
@@ -2772,7 +2922,10 @@ struct ChildArgs {
     /// parent sees EOF on its pipes when the child dies, and vice versa.
     close: [i32; 2],
     err_w: i32,
-    log: i32,
+    /// Host path of the log FIFO the child opens `O_RDWR` as its
+    /// stdout/stderr (fleetr-runtime#67; see log_capture module
+    /// docs for why `O_RDWR`).
+    log_fifo: CString,
     null: i32,
     hostname: Vec<u8>,
     overlay_opts: Option<CString>,
@@ -2831,8 +2984,21 @@ extern "C" fn child_main(data: *mut libc::c_void) -> libc::c_int {
             }
             libc::close(fd);
         }
-        if libc::dup2(a.null, 0) < 0 || libc::dup2(a.log, 1) < 0 || libc::dup2(a.log, 2) < 0 {
+        // stdout/stderr are the log FIFO, opened O_RDWR so the
+        // container holds a read end of its own output pipe: if the
+        // agent dies, writes buffer (then block) instead of raising
+        // SIGPIPE, and the next agent resumes draining at adoption
+        // (fleetr-runtime#67).
+        let log_fd = libc::open(a.log_fifo.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if log_fd < 0
+            || libc::dup2(a.null, 0) < 0
+            || libc::dup2(log_fd, 1) < 0
+            || libc::dup2(log_fd, 2) < 0
+        {
             return fail(2);
+        }
+        if log_fd > 2 {
+            libc::close(log_fd);
         }
         // After the cgroup join, so the container sees its own group as root.
         if libc::unshare(libc::CLONE_NEWCGROUP) != 0 {
@@ -3494,6 +3660,41 @@ mod tests {
         let err = rt.start("corrupt", &spec).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(corrupt_dir.join(RECORD_FILE).exists());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// fleetr-runtime#67: adoption resumes log capture from the
+    /// FIFO a previous agent left: output buffered in the pipe
+    /// while no agent was reading is drained after the undrained
+    /// log file contents, exactly once. The planted record is dead
+    /// and the test holds the FIFO writer itself, standing in for
+    /// the container that kept writing across the agent's death.
+    #[test]
+    fn adoption_resumes_log_capture_from_fifo() {
+        use std::io::Write;
+        let state_dir = adoption_state_dir("adopt-log");
+        plant_record(&state_dir, "dead", &sample_record(i32::MAX - 1, 12345));
+        let fifo = state_dir.join("dead").join(LOG_FIFO_FILE);
+        let read_end = open_fifo_read_end(&fifo).unwrap();
+        drop(read_end);
+        let mut writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        writer.write_all(b"buffered\n").unwrap();
+
+        let mut rt = Runtime::new(&state_dir).unwrap();
+        assert_eq!(
+            rt.take_log_output("dead").unwrap(),
+            b"hello\nbuffered\n",
+            "undrained file contents, then FIFO-buffered output"
+        );
+        assert!(rt.take_log_output("dead").unwrap().is_empty());
+        drop(writer);
+        rt.stop("dead", Duration::ZERO).unwrap();
+        assert!(!state_dir.join("dead").exists());
         drop(rt);
         let _ = std::fs::remove_dir_all(&state_dir);
     }

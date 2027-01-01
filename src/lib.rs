@@ -87,6 +87,8 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod log_capture;
+#[cfg(target_os = "linux")]
 mod netlink;
 #[cfg(target_os = "linux")]
 mod nft;
@@ -102,6 +104,15 @@ pub use stub::Runtime;
 /// holds the Node slice's gateway address and is never deleted by the
 /// runtime; removing it is an operator action on a drained Node.
 pub const BRIDGE_NAME: &str = "fleetr0";
+
+/// Bound on a container's log file (`<state_dir>/<id>/log`): the
+/// reader thread that drains the container's stdout/stderr FIFO
+/// drops the oldest undrained bytes rather than letting the file
+/// grow past this, so sustained output rotates even if the caller
+/// stops draining (fleetr-runtime#67). Matches the agent's total
+/// per-container log retention, so the file can hold a full
+/// retention window of undrained output.
+pub const LOG_FILE_MAX_BYTES: u64 = 10 << 20;
 
 /// rtnetlink protocol marking routes fleetr installed for cross-Node Pod
 /// networking (docs/cross-node-networking.md in fleetr, fleetr#132): 196 is

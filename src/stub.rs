@@ -134,6 +134,12 @@ impl Runtime {
         None
     }
 
+    /// Always fails with [`io::ErrorKind::NotFound`]: nothing ever
+    /// started, so there is no output to drain (fleetr-runtime#67).
+    pub fn take_log_output(&self, id: &str) -> io::Result<Vec<u8>> {
+        Err(io::Error::new(io::ErrorKind::NotFound, id.to_string()))
+    }
+
     /// Always `None`.
     pub fn spec(&self, id: &str) -> Option<&Spec> {
         self.containers.get(id)
@@ -170,6 +176,10 @@ mod tests {
         assert!(rt.list().is_empty());
         assert_eq!(rt.record_allocations().unwrap(), Vec::new());
         assert_eq!(rt.log_path("web"), None);
+        assert_eq!(
+            rt.take_log_output("web").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         assert_eq!(rt.stats("web"), None);
         assert_eq!(rt.spec("web"), None);
 
