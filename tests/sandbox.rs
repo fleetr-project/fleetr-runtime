@@ -8,7 +8,7 @@
 //! here with `rustc -C target-feature=+crt-static`, placed alone in a rootfs.
 
 use fleetr_runtime::{
-    host_veth_name, ExecError, Ipv4Net, Limits, Network, RootfsMode, Runtime, Spec, State,
+    host_veth_name, ExecError, Ipv4Net, Limits, Mount, Network, RootfsMode, Runtime, Spec, State,
     EXEC_MAX_OUTPUT_BYTES,
 };
 use std::io::ErrorKind;
@@ -59,6 +59,22 @@ fn main() {
             .map(|n| n.trim())
             .collect();
         println!("ifaces={}", ifaces.join(","));
+        return;
+    }
+    if arg == "mount-wait" {
+        // Wait until the host-side atomic rename lands, then prove
+        // the mount is read-only by trying to write into it.
+        let mut cert = String::new();
+        for _ in 0..1000 {
+            cert = std::fs::read_to_string("/etc/ssl/fleetr/tls.crt").unwrap_or_default();
+            if cert.trim() == "renewed" { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let write = match std::fs::write("/etc/ssl/fleetr/evil", "x") {
+            Ok(()) => "write-ok".to_string(),
+            Err(e) => format!("write-err-{}", e.raw_os_error().unwrap_or(0)),
+        };
+        println!("cert={} {}", cert.trim(), write);
         return;
     }
     match arg.as_str() {
@@ -134,6 +150,7 @@ fn spec(rootfs: &Path, arg: &str) -> Spec {
         pod: None,
         container: None,
         dns_server: None,
+        mounts: Vec::new(),
     }
 }
 
@@ -191,6 +208,58 @@ fn run_to_completion(mode: Option<RootfsMode>, name: &str) {
 #[test]
 fn runs_isolated_on_overlay_and_logs_to_file() {
     run_to_completion(None, "overlay");
+}
+
+/// fleetr-runtime#69: a read-only bind mount delivers the host
+/// directory at the target (created in the writable rootfs, absent
+/// from the image), a host-side atomic rename inside the source is
+/// visible to the running container (cert renewal), and writing
+/// into the mount fails. The write assertion is what fails if the
+/// read-only remount is skipped: a plain bind mount is writable.
+fn read_only_bind_mount(mode: Option<RootfsMode>, name: &str) {
+    let Some(root) = rootfs() else { return };
+    let (mut rt, _) = runtime(name);
+    if let Some(m) = mode {
+        rt.rootfs_mode = m;
+    }
+    let source = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("certs-{name}"));
+    let _ = std::fs::remove_dir_all(&source);
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("tls.crt"), "initial\n").unwrap();
+    let id = id(name);
+    let mut spec = spec(root, "mount-wait");
+    spec.mounts = vec![Mount {
+        source: source.clone(),
+        target: PathBuf::from("/etc/ssl/fleetr"),
+        read_only: true,
+    }];
+    rt.start(&id, &spec).unwrap();
+    // Renewal by atomic rename on the host side.
+    std::fs::write(source.join("tls.crt.tmp"), "renewed\n").unwrap();
+    std::fs::rename(source.join("tls.crt.tmp"), source.join("tls.crt")).unwrap();
+    assert_eq!(wait_exit(&rt, &id), 0);
+    let log = std::fs::read_to_string(rt.log_path(&id).unwrap()).unwrap();
+    assert!(log.contains("cert=renewed"), "log: {log}");
+    assert!(
+        log.contains("write-err-"),
+        "mount must be read-only, log: {log}"
+    );
+    assert!(
+        !source.join("evil").exists(),
+        "write leaked into the source"
+    );
+    rt.stop(&id, Duration::ZERO).unwrap();
+    let _ = std::fs::remove_dir_all(&source);
+}
+
+#[test]
+fn read_only_bind_mount_on_overlay() {
+    read_only_bind_mount(None, "mount-overlay");
+}
+
+#[test]
+fn read_only_bind_mount_on_copy() {
+    read_only_bind_mount(Some(RootfsMode::Copy), "mount-copy");
 }
 
 #[test]

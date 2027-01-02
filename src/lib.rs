@@ -57,6 +57,18 @@
 //! capability detection naming why it is unavailable on a host that
 //! cannot do it. Orchestration is fleetr-migrate's, not this crate's.
 //!
+//! [`Spec::mounts`] bind-mounts host directories into the container
+//! (fleetr-runtime#69): each [`Mount`] is validated before start
+//! (absolute target inside the rootfs, no duplicates, existing source
+//! directory, read-only only in this slice), its target directory is
+//! created in the writable rootfs without following a symlink out of
+//! the rootfs, and the child bind-mounts the source there and
+//! remounts it read-only before `pivot_root`. This is the primitive
+//! for delivering Pod/Service leaf certificate files: the agent keeps
+//! a per-Pod directory on the host and renews by atomic rename inside
+//! it, and a rename on the host side is visible through the bind
+//! mount, so the container sees renewed files without a restart.
+//!
 //! `Runtime::exec` runs a short command inside a running container
 //! (fleetr-runtime#61, for Exec probes): it `setns`es into the
 //! container's mount/PID/net/UTS/IPC namespaces, chroots to the
@@ -258,6 +270,31 @@ fn veth_name(prefix: &str, pod: &str) -> String {
     name
 }
 
+/// A host directory bind-mounted into the container at `target`
+/// (fleetr-runtime#69), e.g. the per-Pod certificate directory the
+/// agent renews by atomic rename: a rename inside `source` on the
+/// host is visible through the bind mount, so renewed leaf files
+/// reach the workload without a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    /// Host directory to bind-mount. Must exist and be a directory
+    /// at start; a refused mount fails the start, never a silent
+    /// skip.
+    pub source: PathBuf,
+    /// Absolute path inside the container rootfs where `source`
+    /// appears. Must not be `/`, must not contain `..`, and must
+    /// not duplicate or nest inside another mount's target. The
+    /// target directory is created in the writable rootfs if the
+    /// image does not have it; a symlink at or above the target is
+    /// resolved inside the rootfs and never followed out of it.
+    pub target: PathBuf,
+    /// Mount read-only. Only `true` is supported in this slice:
+    /// `false` is refused at start rather than silently mounting
+    /// read-write or read-only. The field is named so read-write
+    /// can be added later without changing the type.
+    pub read_only: bool,
+}
+
 /// What to run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Spec {
@@ -290,6 +327,104 @@ pub struct Spec {
     /// on every start, so a slice change cannot leave a stale
     /// nameserver; it never follows a symlink out of the rootfs.
     pub dns_server: Option<Ipv4Addr>,
+    /// Host directories bind-mounted into the container, empty by
+    /// default so existing callers and persisted records (which
+    /// decode a missing field as no mounts) keep working. See
+    /// [`Mount`].
+    pub mounts: Vec<Mount>,
+}
+
+/// The mount targets' shape rules, checked the same way on every
+/// platform and when decoding a persisted record: absolute, not
+/// `/`, no `..` components (`.` is normalized away), no duplicates, no nesting, not
+/// under the runtime-owned `/proc` or `/.fleetr-old`, and
+/// read-only only. Source existence is *not* checked here: a
+/// record being re-adopted must decode even if its source has
+/// since been removed.
+pub(crate) fn validate_mount_shapes(mounts: &[Mount]) -> std::io::Result<()> {
+    use std::path::Component;
+    let bad = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+    let mut targets: Vec<Vec<std::ffi::OsString>> = Vec::new();
+    for mount in mounts {
+        if !mount.read_only {
+            return Err(bad(format!(
+                "mount {:?} -> {:?}: read-write mounts are not supported yet; \
+                 only read_only: true mounts start",
+                mount.source, mount.target
+            )));
+        }
+        if !mount.target.is_absolute() {
+            return Err(bad(format!(
+                "mount target {:?} must be absolute",
+                mount.target
+            )));
+        }
+        let mut parts: Vec<std::ffi::OsString> = Vec::new();
+        for component in mount.target.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => parts.push(name.to_os_string()),
+                Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
+                    return Err(bad(format!(
+                        "mount target {:?} must not contain `..` or `.` components",
+                        mount.target
+                    )));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(bad(
+                "mount target must not be `/` (the container root itself)".into(),
+            ));
+        }
+        if parts[0] == "proc" || parts[0] == ".fleetr-old" {
+            return Err(bad(format!(
+                "mount target {:?} is under a runtime-owned path",
+                mount.target
+            )));
+        }
+        for seen in &targets {
+            if *seen == parts {
+                return Err(bad(format!("duplicate mount target {:?}", mount.target)));
+            }
+            // A mount nested inside another would resolve its target
+            // through the outer (read-only) bind mount instead of
+            // the writable rootfs, so it could never be created.
+            if parts.starts_with(seen) || seen.starts_with(&parts) {
+                return Err(bad(format!(
+                    "mount target {:?} nests inside another mount target",
+                    mount.target
+                )));
+            }
+        }
+        targets.push(parts);
+    }
+    Ok(())
+}
+
+/// Full mount validation before start, identical in the Linux
+/// runtime and the non-Linux stub: the shape rules plus every
+/// source existing as a directory.
+pub(crate) fn validate_mounts(mounts: &[Mount]) -> std::io::Result<()> {
+    validate_mount_shapes(mounts)?;
+    for mount in mounts {
+        match std::fs::metadata(&mount.source) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("mount source {:?} is not a directory", mount.source),
+                ));
+            }
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("mount source {:?} -> {:?}: {e}", mount.source, mount.target),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The `/etc/resolv.conf` the runtime injects for `dns_server`
@@ -592,6 +727,62 @@ mod tests {
                 .to_string()
                 .contains("cannot enter container namespaces")
         );
+    }
+
+    #[test]
+    fn validate_mounts_refuses_bad_targets_duplicates_and_missing_sources() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetr-runtime-mount-validate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let mount = |source: &PathBuf, target: &str, read_only: bool| Mount {
+            source: source.clone(),
+            target: PathBuf::from(target),
+            read_only,
+        };
+        // A well-formed read-only mount of an existing directory passes,
+        // and no mounts at all is the default.
+        assert!(validate_mounts(&[]).is_ok());
+        assert!(validate_mounts(&[mount(&dir, "/etc/ssl/fleetr", true)]).is_ok());
+        for (mounts, why) in [
+            (vec![mount(&dir, "etc/ssl", true)], "relative target"),
+            (vec![mount(&dir, "/etc/../ssl", true)], "`..` in target"),
+            (vec![mount(&dir, "/", true)], "target is /"),
+            (vec![mount(&dir, "/proc/certs", true)], "target under /proc"),
+            (
+                vec![mount(&dir, "/certs", true), mount(&dir, "/certs/", true)],
+                "duplicate target (trailing slash)",
+            ),
+            (
+                vec![
+                    mount(&dir, "/certs", true),
+                    mount(&dir, "/certs/inner", true),
+                ],
+                "nested target",
+            ),
+            (
+                vec![mount(&dir.join("missing"), "/certs", true)],
+                "missing source",
+            ),
+            (vec![mount(&file, "/certs", true)], "source is a file"),
+            (vec![mount(&dir, "/certs", false)], "read-write refused"),
+        ] {
+            let err = validate_mounts(&mounts).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{why}: {err}");
+            assert!(
+                err.to_string().contains("mount"),
+                "{why} must name the mount: {err}"
+            );
+        }
+        // The missing-source error names the source so the caller can
+        // tell which directory the agent failed to create.
+        let err = validate_mounts(&[mount(&dir.join("missing"), "/certs", true)]).unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

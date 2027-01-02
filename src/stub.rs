@@ -8,9 +8,10 @@
 //! and `log_path`/`spec` return `None`. No panics, no `todo!()`.
 
 use crate::ipam;
+use crate::Mount;
 use crate::{
-    unsupported_start_error, validate_exec, ExecError, ExecOutput, Info, Ipv4Net, Layout,
-    RootfsMode, Spec, Stats,
+    unsupported_start_error, validate_exec, validate_mounts, ExecError, ExecOutput, Info, Ipv4Net,
+    Layout, RootfsMode, Spec, Stats,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,8 +49,11 @@ impl Runtime {
         })
     }
 
-    /// Always fails with [`io::ErrorKind::Unsupported`] naming the platform.
-    pub fn start(&mut self, _id: &str, _spec: &Spec) -> io::Result<()> {
+    /// Always fails: mount validation runs first (identical to the
+    /// Linux runtime, fleetr-runtime#69), then
+    /// [`io::ErrorKind::Unsupported`] naming the platform.
+    pub fn start(&mut self, _id: &str, spec: &Spec) -> io::Result<()> {
+        validate_mounts(&spec.mounts)?;
         Err(unsupported_start_error(std::env::consts::OS))
     }
 
@@ -195,6 +199,19 @@ mod tests {
         );
         // A failed start registers nothing.
         assert!(rt.list().is_empty());
+
+        // Mount validation precedes the unsupported error, as on
+        // Linux: a bad mount is InvalidInput everywhere.
+        let bad_mount = Spec {
+            mounts: vec![Mount {
+                source: dir.clone(),
+                target: PathBuf::from("relative"),
+                read_only: true,
+            }],
+            ..spec.clone()
+        };
+        let err = rt.start("web", &bad_mount).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
 
         let err = rt
             .stop("web", Duration::ZERO)
