@@ -9,9 +9,10 @@ use crate::log_capture::{open_fifo_read_end, LogCapture};
 use crate::netlink;
 use crate::nft;
 use crate::{
-    host_veth_name, peer_veth_name, resolv_conf, valid_id, validate_exec, ExecError, ExecOutput,
-    Info, Ipv4Net, Layout, Limits, Network, RootfsMode, Spec, State, BRIDGE_NAME,
-    EXEC_MAX_OUTPUT_BYTES, LOG_FILE_MAX_BYTES, NODE_ROUTE_PROTOCOL,
+    host_veth_name, peer_veth_name, resolv_conf, valid_id, validate_exec, validate_mount_shapes,
+    validate_mounts, ExecError, ExecOutput, Info, Ipv4Net, Layout, Limits, Mount, Network,
+    RootfsMode, Spec, State, BRIDGE_NAME, EXEC_MAX_OUTPUT_BYTES, LOG_FILE_MAX_BYTES,
+    NODE_ROUTE_PROTOCOL,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,12 +132,28 @@ fn identity_alive(pid: i32, start_time: u64) -> bool {
     matches!(proc_identity(pid), Some((state, t)) if t == start_time && !matches!(state, 'Z' | 'X' | 'x'))
 }
 
-fn encode_record(record: &Record) -> Vec<u8> {
-    let rootfs = match record.spec.rootfs.to_str() {
+fn encode_path(path: &Path) -> serde_json::Value {
+    match path.to_str() {
         Some(s) => serde_json::json!(s),
         // Non-UTF-8 paths round-trip as a byte array.
-        None => serde_json::json!(record.spec.rootfs.as_os_str().as_bytes()),
-    };
+        None => serde_json::json!(path.as_os_str().as_bytes()),
+    }
+}
+
+fn encode_record(record: &Record) -> Vec<u8> {
+    let rootfs = encode_path(&record.spec.rootfs);
+    let mounts: Vec<serde_json::Value> = record
+        .spec
+        .mounts
+        .iter()
+        .map(|mount| {
+            serde_json::json!({
+                "source": encode_path(&mount.source),
+                "target": encode_path(&mount.target),
+                "read_only": mount.read_only,
+            })
+        })
+        .collect();
     let network = match &record.spec.network {
         Network::Host => serde_json::json!({"mode": "host"}),
         Network::New {
@@ -173,6 +190,7 @@ fn encode_record(record: &Record) -> Vec<u8> {
             },
             "network": network,
             "dns_server": record.spec.dns_server.map(|ip| ip.to_string()),
+            "mounts": mounts,
         },
     }))
     .expect("record is plain JSON data")
@@ -195,19 +213,22 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
         .filter(|t| *t > 0)
         .ok_or_else(|| bad("start_time"))?;
     let spec = &v["spec"];
-    let rootfs = match &spec["rootfs"] {
-        serde_json::Value::String(s) => PathBuf::from(s),
-        serde_json::Value::Array(bytes) => {
-            let bytes: Option<Vec<u8>> = bytes
-                .iter()
-                .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
-                .collect();
-            PathBuf::from(std::ffi::OsString::from_vec(
-                bytes.ok_or_else(|| bad("spec.rootfs"))?,
-            ))
+    let decode_path = |value: &serde_json::Value, what: &'static str| -> io::Result<PathBuf> {
+        match value {
+            serde_json::Value::String(s) => Ok(PathBuf::from(s)),
+            serde_json::Value::Array(bytes) => {
+                let bytes: Option<Vec<u8>> = bytes
+                    .iter()
+                    .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+                    .collect();
+                Ok(PathBuf::from(std::ffi::OsString::from_vec(
+                    bytes.ok_or_else(|| bad(what))?,
+                )))
+            }
+            _ => Err(bad(what)),
         }
-        _ => return Err(bad("spec.rootfs")),
     };
+    let rootfs = decode_path(&spec["rootfs"], "spec.rootfs")?;
     let strings = |v: &serde_json::Value| -> Option<Vec<String>> {
         v.as_array()?
             .iter()
@@ -305,6 +326,28 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
     if dns_server.is_some_and(|ip| ip.is_unspecified()) {
         return Err(bad("spec.dns_server is unspecified"));
     }
+    // Records written before bind mounts existed have no mounts
+    // field: no mounts. A present field must decode exactly and
+    // satisfy the target shape rules; source existence is not
+    // re-checked, so adoption survives a removed source directory.
+    let mounts = match &spec["mounts"] {
+        serde_json::Value::Null => Vec::new(),
+        serde_json::Value::Array(entries) => {
+            let mut mounts = Vec::new();
+            for entry in entries {
+                mounts.push(Mount {
+                    source: decode_path(&entry["source"], "spec.mounts.source")?,
+                    target: decode_path(&entry["target"], "spec.mounts.target")?,
+                    read_only: entry["read_only"]
+                        .as_bool()
+                        .ok_or_else(|| bad("spec.mounts.read_only"))?,
+                });
+            }
+            validate_mount_shapes(&mounts).map_err(|_| bad("spec.mounts target shape"))?;
+            mounts
+        }
+        _ => return Err(bad("spec.mounts")),
+    };
     // Network/pod_ip consistency (docs/networking.md): the record is
     // the IPAM's allocated set, so a record whose mode and Pod IP
     // disagree must fail visibly instead of reserving the wrong thing
@@ -363,6 +406,7 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
             pod,
             container,
             dns_server,
+            mounts,
         },
     })
 }
@@ -1270,6 +1314,7 @@ impl Runtime {
                 ),
             ));
         }
+        validate_mounts(&spec.mounts)?;
         if spec.dns_server.is_some_and(|ip| ip.is_unspecified()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1498,6 +1543,24 @@ impl Runtime {
                 return Err(e);
             }
         }
+        // Bind-mount targets (fleetr-runtime#69): create each target
+        // directory in the writable rootfs before clone, resolving
+        // image symlinks inside the rootfs exactly like resolv.conf
+        // injection, so the child bind-mounts onto a real directory
+        // in the merged view and never through a symlink out of it.
+        let prepared_mounts = {
+            let (write_root, image_root) = match self.rootfs_mode {
+                RootfsMode::Overlay => (dir.join("upper"), spec.rootfs.clone()),
+                RootfsMode::Copy => (merged.clone(), merged.clone()),
+            };
+            match prepare_mount_targets(&write_root, &image_root, &merged, &spec.mounts) {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(e);
+                }
+            }
+        };
         let null = std::fs::File::open("/dev/null")?;
         let (sync_r, sync_w) = pipe()?;
         let (err_r, err_w) = pipe()?;
@@ -1539,6 +1602,16 @@ impl Runtime {
             netns_path: sibling_pid
                 .map(|pid| cstr(format!("/proc/{pid}/ns/net")))
                 .transpose()?,
+            mounts: prepared_mounts
+                .iter()
+                .map(|(source, target, read_only)| {
+                    Ok((
+                        cstr(source.as_os_str())?,
+                        cstr(target.as_os_str())?,
+                        *read_only,
+                    ))
+                })
+                .collect::<io::Result<_>>()?,
         };
         let argv = nul_terminated(&args.argv);
         let envp = nul_terminated(&args.envp);
@@ -2680,7 +2753,8 @@ fn collect_exec(
     })
 }
 
-/// Resolve `/etc` inside the image rootfs at `image_root` to a relative
+/// Resolve a relative directory path inside the image rootfs at
+/// `image_root` to a relative
 /// directory path, interpreting symlinks with container semantics: an
 /// absolute target restarts from the rootfs root, a relative target is
 /// relative to the link's directory, and `..` that would escape the
@@ -2689,20 +2763,30 @@ fn collect_exec(
 /// resolution (the caller creates it in the writable root); a component
 /// that exists but is not a directory fails visibly, since shadowing it
 /// with a directory in the overlay upper would hide image content.
-fn resolve_etc_dir(image_root: &Path) -> io::Result<PathBuf> {
+fn resolve_dir_in_rootfs(
+    image_root: &Path,
+    relative: &Path,
+    label: &str,
+    refusal: &str,
+) -> io::Result<PathBuf> {
     use std::collections::VecDeque;
     use std::path::Component;
     let bad = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
     let mut resolved: Vec<std::ffi::OsString> = Vec::new();
-    let mut pending: VecDeque<std::ffi::OsString> =
-        VecDeque::from([std::ffi::OsString::from("etc")]);
+    let mut pending: VecDeque<std::ffi::OsString> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_os_string()),
+            _ => None,
+        })
+        .collect();
     let mut links = 0;
     while let Some(component) = pending.pop_front() {
         if component == ".." {
             if resolved.pop().is_none() {
-                return Err(bad(
-                    "rootfs /etc symlink escapes the rootfs; refusing to write resolv.conf".into(),
-                ));
+                return Err(bad(format!(
+                    "{label} symlink escapes the rootfs; {refusal}"
+                )));
             }
             continue;
         }
@@ -2717,9 +2801,7 @@ fn resolve_etc_dir(image_root: &Path) -> io::Result<PathBuf> {
             Ok(meta) if meta.file_type().is_symlink() => {
                 links += 1;
                 if links > 40 {
-                    return Err(bad(
-                        "rootfs /etc symlink loop; refusing to write resolv.conf".into(),
-                    ));
+                    return Err(bad(format!("{label} symlink loop; {refusal}")));
                 }
                 let target = std::fs::read_link(&candidate)?;
                 let mut rest: VecDeque<std::ffi::OsString> = VecDeque::new();
@@ -2730,7 +2812,7 @@ fn resolve_etc_dir(image_root: &Path) -> io::Result<PathBuf> {
                         Component::ParentDir => rest.push_back("..".into()),
                         Component::Normal(name) => rest.push_back(name.to_os_string()),
                         Component::Prefix(_) => {
-                            return Err(bad("rootfs /etc symlink has a path prefix".into()))
+                            return Err(bad(format!("{label} symlink has a path prefix")))
                         }
                     }
                 }
@@ -2739,7 +2821,7 @@ fn resolve_etc_dir(image_root: &Path) -> io::Result<PathBuf> {
             }
             Ok(meta) if !meta.is_dir() => {
                 return Err(bad(format!(
-                    "rootfs {} is not a directory; refusing to write resolv.conf",
+                    "rootfs {} is not a directory; {refusal}",
                     candidate.display()
                 )));
             }
@@ -2755,6 +2837,68 @@ fn resolve_etc_dir(image_root: &Path) -> io::Result<PathBuf> {
         }
     }
     Ok(resolved.iter().collect())
+}
+
+fn resolve_etc_dir(image_root: &Path) -> io::Result<PathBuf> {
+    resolve_dir_in_rootfs(
+        image_root,
+        Path::new("etc"),
+        "rootfs /etc",
+        "refusing to write resolv.conf",
+    )
+}
+
+/// Create every mount target directory in the writable root
+/// (`write_root`: the overlay upper, or the copied tree where
+/// `write_root == image_root`) and return `(canonical source,
+/// target in the merged view, read_only)` per mount for the child
+/// to bind-mount (fleetr-runtime#69). Targets resolve inside
+/// `image_root` first, so an image symlink at or above the target
+/// lands the mount at its in-rootfs destination and a symlink
+/// escaping the rootfs fails the start; the directory created in
+/// the writable root is checked not to be a symlink itself.
+fn prepare_mount_targets(
+    write_root: &Path,
+    image_root: &Path,
+    merged: &Path,
+    mounts: &[Mount],
+) -> io::Result<Vec<(PathBuf, PathBuf, bool)>> {
+    let mut prepared = Vec::new();
+    for mount in mounts {
+        let relative = mount
+            .target
+            .strip_prefix("/")
+            .expect("mount targets are validated absolute");
+        let resolved = resolve_dir_in_rootfs(
+            image_root,
+            relative,
+            &format!("mount target {:?}", mount.target),
+            "refusing to mount through it",
+        )?;
+        if resolved.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "mount target {:?} resolves to the container root; refusing to mount over it",
+                    mount.target
+                ),
+            ));
+        }
+        let dir = write_root.join(&resolved);
+        std::fs::create_dir_all(&dir)?;
+        if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is a symlink; refusing to mount onto it", dir.display()),
+            ));
+        }
+        prepared.push((
+            mount.source.canonicalize()?,
+            merged.join(&resolved),
+            mount.read_only,
+        ));
+    }
+    Ok(prepared)
 }
 
 /// Write the injected `/etc/resolv.conf` for `dns_server` into the
@@ -2873,7 +3017,7 @@ fn copy_file_staged(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Child setup steps, reported back on failure.
-const STEPS: [&str; 12] = [
+const STEPS: [&str; 13] = [
     "wait for cgroup join",
     "setns into sibling netns",
     "stdio",
@@ -2886,6 +3030,7 @@ const STEPS: [&str; 12] = [
     "pivot_root",
     "execve",
     "chdir working dir",
+    "bind mount",
 ];
 
 fn decode_child_error(report: &[u8], state_dir: &Path, mode: RootfsMode) -> io::Error {
@@ -2935,6 +3080,10 @@ struct ChildArgs {
     working_dir: CString,
     /// `/proc/<sibling_pid>/ns/net` for `Network::Join`, else `None`.
     netns_path: Option<CString>,
+    /// `(canonical host source, target in the merged rootfs,
+    /// read_only)` per bind mount (fleetr-runtime#69), prepared by
+    /// the parent so the child only issues the mount syscalls.
+    mounts: Vec<(CString, CString, bool)>,
     exe: CString,
     argv: Vec<CString>,
     envp: Vec<CString>,
@@ -3057,6 +3206,56 @@ extern "C" fn child_main(data: *mut libc::c_void) -> libc::c_int {
         ) != 0
         {
             return fail(8);
+        }
+        // Bind mounts (fleetr-runtime#69), still in the host mount
+        // namespace view so the source paths resolve on the host,
+        // onto target directories the parent created in the merged
+        // rootfs. Read-only is a second remount: a bind mount
+        // ignores MS_RDONLY on the initial mount, so skipping the
+        // remount would leave the directory writable.
+        for (source, target, read_only) in &a.mounts {
+            if libc::mount(
+                source.as_ptr(),
+                target.as_ptr(),
+                empty,
+                libc::MS_BIND,
+                std::ptr::null(),
+            ) != 0
+            {
+                return fail(12);
+            }
+            if *read_only {
+                // Preserve the bind mount's current flags on the
+                // remount: in a user namespace the source mount's
+                // nosuid/nodev/noexec are locked, and a remount that
+                // drops them is refused with EPERM (observed on the
+                // dev VM, where /tmp and /home are nosuid,nodev).
+                // statvfs f_flag and the MS_* flags share values for
+                // the bits preserved here.
+                let mut st: libc::statvfs = std::mem::zeroed();
+                if libc::statvfs(target.as_ptr(), &mut st) != 0 {
+                    return fail(12);
+                }
+                let preserve = st.f_flag
+                    & (libc::MS_NOSUID
+                        | libc::MS_NODEV
+                        | libc::MS_NOEXEC
+                        | libc::MS_SYNCHRONOUS
+                        | libc::MS_MANDLOCK
+                        | libc::MS_NOATIME
+                        | libc::MS_NODIRATIME
+                        | libc::MS_RELATIME);
+                if libc::mount(
+                    empty,
+                    target.as_ptr(),
+                    empty,
+                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | preserve,
+                    std::ptr::null(),
+                ) != 0
+                {
+                    return fail(12);
+                }
+            }
         }
         if libc::syscall(libc::SYS_pivot_root, a.merged.as_ptr(), a.put_old.as_ptr()) != 0
             || libc::chdir(root) != 0
@@ -3465,6 +3664,46 @@ mod tests {
         }
     }
 
+    /// fleetr-runtime#69: mount targets are created in the writable
+    /// root, image symlinks resolve inside the rootfs, and a symlink
+    /// escaping it (or a target that is a file) fails before clone
+    /// instead of mounting onto a host path.
+    #[test]
+    fn mount_targets_created_in_writable_root_and_symlink_escape_refused() {
+        let image = resolv_test_dir("mount-image");
+        let upper = resolv_test_dir("mount-upper");
+        let merged = resolv_test_dir("mount-merged");
+        let source = resolv_test_dir("mount-source");
+        let mount = |target: &str| Mount {
+            source: source.clone(),
+            target: PathBuf::from(target),
+            read_only: true,
+        };
+        // Missing nested target: created in the upper, reported in
+        // the merged view, source canonicalized.
+        let prepared =
+            prepare_mount_targets(&upper, &image, &merged, &[mount("/etc/ssl/fleetr")]).unwrap();
+        assert!(upper.join("etc/ssl/fleetr").is_dir());
+        assert_eq!(prepared[0].0, source.canonicalize().unwrap());
+        assert_eq!(prepared[0].1, merged.join("etc/ssl/fleetr"));
+        assert!(prepared[0].2);
+        // An in-rootfs symlink lands the mount at its destination.
+        std::fs::create_dir_all(image.join("usr/certs")).unwrap();
+        std::os::unix::fs::symlink("usr/certs", image.join("certs")).unwrap();
+        let prepared = prepare_mount_targets(&upper, &image, &merged, &[mount("/certs")]).unwrap();
+        assert_eq!(prepared[0].1, merged.join("usr/certs"));
+        // An escaping symlink and a file target are refused.
+        std::os::unix::fs::symlink("../../etc", image.join("escape")).unwrap();
+        let err = prepare_mount_targets(&upper, &image, &merged, &[mount("/escape")]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        std::fs::write(image.join("afile"), "x").unwrap();
+        let err = prepare_mount_targets(&upper, &image, &merged, &[mount("/afile")]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        for dir in [&image, &upper, &merged, &source] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     fn sample_record(pid: i32, start_time: u64) -> Record {
         Record {
             pid,
@@ -3484,6 +3723,7 @@ mod tests {
                 pod: None,
                 container: None,
                 dns_server: None,
+                mounts: Vec::new(),
             },
         }
     }
@@ -3556,6 +3796,17 @@ mod tests {
         );
         assert_eq!(legacy.pod_ip, Some("10.244.3.2".parse().unwrap()));
         assert_eq!(legacy.spec.dns_server, None);
+        // Pre-mount records decode with no mounts; a mount
+        // round-trips source, target and read_only exactly.
+        assert_eq!(old.spec.mounts, Vec::new());
+        let mut mounted = sample_record(4324, 98768);
+        mounted.spec.mounts = vec![Mount {
+            source: PathBuf::from("/var/lib/fleetr/certs/web"),
+            target: PathBuf::from("/etc/ssl/fleetr"),
+            read_only: true,
+        }];
+        let decoded = decode_record(&encode_record(&mounted)).unwrap();
+        assert_eq!(decoded.spec, mounted.spec);
         // Corrupt network fields are rejected, never guessed.
         for corrupt in [
             &br#"{"pid":5,"start_time":1,"pod_ip":"999.1.1.1","spec":{"rootfs":"/r","args":["/w"],"env":{}}}"#[..],
@@ -3572,6 +3823,11 @@ mod tests {
             // dns_server on a host-network record contradicts
             // hostNetwork keeping the host resolver (fleetr#122).
             br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"network":{"mode":"host"},"dns_server":"10.244.3.1"}}"#,
+            // Corrupt mounts are rejected, never guessed or dropped:
+            // a relative target, a missing read_only, a duplicate.
+            br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"mounts":[{"source":"/c","target":"certs","read_only":true}]}}"#,
+            br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"mounts":[{"source":"/c","target":"/certs"}]}}"#,
+            br#"{"pid":5,"start_time":1,"spec":{"rootfs":"/r","args":["/w"],"env":{},"mounts":[{"source":"/c","target":"/certs","read_only":true},{"source":"/d","target":"/certs","read_only":true}]}}"#,
         ] {
             assert_eq!(
                 decode_record(corrupt).map(|_| ()).unwrap_err().kind(),
